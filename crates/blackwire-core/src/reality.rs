@@ -12,11 +12,9 @@ use base64::Engine as _;
 
 use blackwire_app::dispatcher::Dispatcher;
 use blackwire_app::features::{
-    ConnectionHandler, InboundHandler, OutboundConnectResult, OutboundHandler,
+    ConnectionHandler, InboundHandler, OutboundConnectResult, OutboundHandler, UdpOutboundSession,
 };
-use blackwire_common::{
-    with_handshake_timeout, BoxedStream, DirectCopyStream, ProxyError, RelayRateLimit,
-};
+use blackwire_common::{with_handshake_timeout, BoxedStream, ProxyError, RelayRateLimit};
 use blackwire_config::schema::{SecurityType, StreamSettingsConfig};
 use blackwire_protocol::vless::codec::Command;
 use blackwire_protocol::vless::{
@@ -25,8 +23,8 @@ use blackwire_protocol::vless::{
 use tracing::{debug, warn};
 
 use blackwire_transport::{
-    complete_tls13_server_handshake, RealityClient, RealityClientConfig, RealityServer,
-    RealityServerConfig, Tls13Stream,
+    RealityClient, RealityClientConfig, RealityServer, RealityServerConfig,
+    RealityTlsServerSecurity, SecurityLayer,
 };
 
 const MAX_LEGACY_REALITY_TIME_DIFF_SECONDS: u64 = 3600;
@@ -99,30 +97,21 @@ impl ConnectionHandler for RealityConnectionHandler {
                     );
                     error
                 })?;
-        let cover_profile = accepted.cover_profile;
-        let mut stream = accepted.stream;
+        let (security, stream) = RealityTlsServerSecurity::from_accepted(accepted, &self.cover_sni);
         // Keep this on the custom TLS path: rustls does not currently negotiate with uTLS REALITY clients.
-        let app_keys = with_handshake_timeout(
-            self.handshake_timeout,
-            complete_tls13_server_handshake(
-                &mut stream,
-                &accepted.auth_key,
-                &self.cover_sni,
-                cover_profile.as_ref(),
-            ),
-        )
-        .await
-        .map_err(|e| {
-            warn!(
-                inbound = %self.inbound_tag,
-                source = %source,
-                duration_ms = started.elapsed().as_millis(),
-                error = %e,
-                sni = %self.cover_sni,
-                "REALITY post-auth TLS handshake failed"
-            );
-            e
-        })?;
+        let stream = with_handshake_timeout(self.handshake_timeout, security.handshake(stream))
+            .await
+            .map_err(|e| {
+                warn!(
+                    inbound = %self.inbound_tag,
+                    source = %source,
+                    duration_ms = started.elapsed().as_millis(),
+                    error = %e,
+                    sni = %self.cover_sni,
+                    "REALITY post-auth TLS handshake failed"
+                );
+                e
+            })?;
         debug!(
             inbound = %self.inbound_tag,
             source = %source,
@@ -132,9 +121,6 @@ impl ConnectionHandler for RealityConnectionHandler {
         // XTLS Vision's authenticated `direct` command must be able to remove
         // the outer REALITY TLS framing before raw destination TLS records
         // arrive on the socket.
-        let stream = Box::new(DirectCopyStream::new(Tls13Stream::new_server(
-            stream, app_keys,
-        )));
         self.inbound
             .handle(stream, source, Arc::clone(&self.dispatcher))
             .await
@@ -181,6 +167,18 @@ impl OutboundHandler for RealityVlessOutbound {
         &self.tag
     }
 
+    async fn open_udp_session(
+        &self,
+        _ctx: &blackwire_app::context::Context,
+        dest: &blackwire_common::Address,
+    ) -> Result<Option<Arc<dyn UdpOutboundSession>>, ProxyError> {
+        blackwire_protocol::vless::udp_session::validate_udp_target(&self.uuid, &self.flow, dest)?;
+        let stream = self.reality.dial().await?;
+        blackwire_protocol::vless::open_vless_udp_session(stream, &self.uuid, &self.flow, dest)
+            .await
+            .map(Some)
+    }
+
     async fn connect(
         &self,
         _ctx: &blackwire_app::context::Context,
@@ -221,13 +219,13 @@ pub(crate) fn build_reality_client(
             anyhow::anyhow!("REALITY outbound missing streamSettings.realitySettings")
         })?;
 
-    Ok(RealityClient::new(RealityClientConfig {
+    Ok(RealityClient::try_new(RealityClientConfig {
         server,
         server_public_key: parse_reality_key_32(&reality.public_key, "publicKey")?,
         short_id: parse_short_id(&reality.short_id, "shortId")?,
         sni: require_non_empty(&reality.server_name, "serverName")?.to_string(),
         fingerprint: reality.fingerprint.clone(),
-    }))
+    })?)
 }
 
 pub(crate) fn build_reality_server(

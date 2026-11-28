@@ -6,6 +6,64 @@ use crate::profile::FingerprintProfile;
 use bytes::BytesMut;
 use rand::SeedableRng;
 
+#[test]
+fn disabled_grease_keeps_real_lists_and_valid_lengths() {
+    let mut profile = FingerprintProfile::chrome_131();
+    profile.grease_policy = crate::GreasePolicy::Disabled;
+    let hello = ClientHelloBuilder::new(profile.clone()).build(
+        "example.com",
+        &[0x11; 32],
+        &[0x22; 32],
+        Some(&[0x33; 32]),
+        &mut rand::rngs::SmallRng::seed_from_u64(42),
+    );
+    let parsed = parse_client_hello(&hello).unwrap();
+    assert_eq!(parsed.cipher_suites, profile.cipher_suites);
+    assert_eq!(
+        parsed
+            .extensions
+            .iter()
+            .map(|ext| ext.ext_type)
+            .collect::<Vec<_>>(),
+        profile.extensions
+    );
+    assert_eq!(
+        extract_supported_groups(&parsed).unwrap(),
+        profile.supported_groups
+    );
+    assert_eq!(
+        extract_supported_versions(&parsed).unwrap(),
+        vec![0x0304, 0x0303, 0x0302]
+    );
+    let shares = parsed
+        .extensions
+        .iter()
+        .find(|ext| ext.ext_type == 51)
+        .unwrap();
+    assert_eq!(&shares.data[..6], &[0, 36, 0, 29, 0, 32]);
+    assert_eq!(&shares.data[6..], &[0x33; 32]);
+}
+
+#[test]
+fn selected_and_loaded_chrome_profiles_preserve_default_wire_bytes() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fingerprints/chrome-131.json");
+    for profile in [
+        FingerprintProfile::named("chrome").unwrap(),
+        FingerprintProfile::named("chrome-131").unwrap(),
+        FingerprintProfile::from_json_file(&path).unwrap(),
+    ] {
+        let hello = ClientHelloBuilder::new(profile).build(
+            "example.com",
+            &[0x11; 32],
+            &[0x22; 32],
+            Some(&[0x33; 32]),
+            &mut rand::rngs::SmallRng::seed_from_u64(42),
+        );
+        assert_eq!(hello, build_test_hello());
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ParsedClientHello {
     record_type: u8,

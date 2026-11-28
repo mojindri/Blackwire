@@ -40,19 +40,27 @@
 //! ```
 
 pub mod cache;
+pub mod destination;
 pub mod fakeip;
+pub mod interception;
+pub mod listener;
+pub mod policy;
 pub mod resolver;
+mod runtime;
+pub mod transport;
+mod upstream;
 
 use std::net::{IpAddr, Ipv4Addr};
 
 use blackwire_common::ProxyError;
 
+pub use blackwire_config::schema::{DnsClientSubnet, DnsQueryPolicy, DnsUpstreamSelection};
 pub use cache::DnsCache;
+pub use destination::{AddressSelection, DestinationResolver, LookupPurpose};
 pub use fakeip::FakeIpPool;
+pub use interception::{InterceptAnswer, InterceptQueryType};
+pub use policy::DnsFallbackPolicy;
 pub use resolver::DnsResolver;
-
-const DNS_POSITIVE_TTL_SECS: u64 = 300;
-const DNS_NEGATIVE_TTL_SECS: u64 = 5;
 
 /// Configuration for the `DnsModule`.
 #[derive(Debug, Clone)]
@@ -66,7 +74,7 @@ pub struct DnsModuleConfig {
     /// CIDR range to allocate fake IPs from. Default: `"198.18.0.0/15"`.
     pub fake_ip_range: String,
 
-    /// Domain names that bypass FakeIP (always resolved normally).
+    /// Exact names and suffixes that bypass FakeIP (case-insensitive).
     pub fake_ip_filter: Vec<String>,
 }
 
@@ -84,9 +92,9 @@ impl Default for DnsModuleConfig {
 /// The DNS module: real resolver + FakeIP pool + TTL cache.
 pub struct DnsModule {
     resolver: DnsResolver,
-    cache: DnsCache,
     fakeip: Option<FakeIpPool>,
     filter: Vec<String>,
+    fallback: DnsFallbackPolicy,
 }
 
 impl DnsModule {
@@ -95,8 +103,23 @@ impl DnsModule {
     /// `servers` is used to configure the upstream resolver. If empty, the
     /// system resolver is used.
     pub async fn new(config: DnsModuleConfig) -> Result<Self, ProxyError> {
-        let resolver = DnsResolver::new(&config.servers).await?;
-        let cache = DnsCache::new(512);
+        Self::new_with_fallback(config, DnsFallbackPolicy::default()).await
+    }
+
+    /// Construct with explicit fallback choices and default query policy.
+    pub async fn new_with_fallback(
+        config: DnsModuleConfig,
+        fallback: DnsFallbackPolicy,
+    ) -> Result<Self, ProxyError> {
+        Self::new_with_policy(config, fallback, DnsQueryPolicy::default()).await
+    }
+
+    pub async fn new_with_policy(
+        config: DnsModuleConfig,
+        fallback: DnsFallbackPolicy,
+        query: DnsQueryPolicy,
+    ) -> Result<Self, ProxyError> {
+        let resolver = DnsResolver::new_with_policy(&config.servers, fallback, query).await?;
         let fakeip = if config.fake_ip_enabled {
             Some(
                 FakeIpPool::new(&config.fake_ip_range)
@@ -107,46 +130,39 @@ impl DnsModule {
         };
         Ok(Self {
             resolver,
-            cache,
             fakeip,
-            filter: config.fake_ip_filter,
+            filter: config
+                .fake_ip_filter
+                .into_iter()
+                .map(|name| cache::cache_key(name.trim()))
+                .filter(|name| !name.is_empty())
+                .collect(),
+            fallback,
         })
+    }
+
+    pub fn fallback_policy(&self) -> DnsFallbackPolicy {
+        self.fallback
     }
 
     /// Resolve a domain name to a list of real IP addresses.
     ///
     /// Results are cached with TTL. Returns an error if resolution fails.
     pub async fn resolve(&self, domain: &str) -> Result<Vec<IpAddr>, ProxyError> {
-        // Check cache first.
-        if let Some(cached) = self.cache.get(domain) {
-            return Ok(cached);
-        }
-        if self.cache.is_negative_cached(domain) {
-            return Err(ProxyError::DnsResolutionFailed(format!(
-                "{domain} (negative cache)"
-            )));
-        }
-
-        match self.resolver.resolve(domain).await {
-            Ok(ips) => {
-                self.cache
-                    .insert(domain, ips.clone(), DNS_POSITIVE_TTL_SECS);
-                Ok(ips)
-            }
-            Err(e) => {
-                self.cache.insert_negative(domain, DNS_NEGATIVE_TTL_SECS);
-                Err(e)
-            }
-        }
+        self.resolver.resolve(domain).await
     }
 
     /// Assign or retrieve the FakeIP for a domain.
     ///
-    /// Returns `Some(ip)` when FakeIP is enabled, or `None` when FakeIP is
-    /// disabled. Callers must check `is_filtered` before calling this; the
-    /// filter is not enforced internally (same architecture as xray).
+    /// Returns `None` when disabled, bypassed, empty, or a literal IP. Filter
+    /// enforcement belongs here, so callers cannot bypass it by omitting a check.
+    /// Names use the same case/trailing-dot normalization as the real cache.
     pub fn resolve_fake(&self, domain: &str) -> Option<Ipv4Addr> {
-        self.fakeip.as_ref().map(|pool| pool.allocate(domain))
+        let name = cache::cache_key(domain);
+        if !self.should_fake(&name) {
+            return None;
+        }
+        self.fakeip.as_ref().map(|pool| pool.allocate(&name))
     }
 
     /// Look up the domain name that was assigned a given fake IP.
@@ -168,15 +184,31 @@ impl DnsModule {
     ///
     /// Filtered domains should be resolved normally rather than with FakeIP.
     pub fn is_filtered(&self, domain: &str) -> bool {
+        let name = cache::cache_key(domain);
+        self.matches_filter(&name)
+    }
+
+    fn should_fake(&self, name: &str) -> bool {
+        self.fakeip.is_some()
+            && !name.is_empty()
+            && name.parse::<IpAddr>().is_err()
+            && !self.matches_filter(name)
+    }
+
+    fn matches_filter(&self, domain: &str) -> bool {
         self.filter.iter().any(|f| {
-            if domain == f {
+            // Ignore empty entries even in internally constructed test modules.
+            if f.is_empty() {
+                return false;
+            }
+            if domain.eq_ignore_ascii_case(f) {
                 return true;
             }
             // Equivalent to `domain.ends_with(".{f}")` but without allocating a
             // formatted suffix string per filter entry on every query.
             domain.len() > f.len()
                 && domain.as_bytes()[domain.len() - f.len() - 1] == b'.'
-                && domain.ends_with(f.as_str())
+                && domain[domain.len() - f.len()..].eq_ignore_ascii_case(f)
         })
     }
 }
@@ -184,6 +216,24 @@ impl DnsModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn module_threads_explicit_fallback_policy_into_construction() {
+        let config = DnsModuleConfig {
+            servers: vec!["udp://127.0.0.1:invalid".into()],
+            ..Default::default()
+        };
+        assert!(
+            DnsModule::new_with_fallback(config, DnsFallbackPolicy::STRICT)
+                .await
+                .is_err()
+        );
+        let module =
+            DnsModule::new_with_fallback(DnsModuleConfig::default(), DnsFallbackPolicy::STRICT)
+                .await
+                .unwrap();
+        assert_eq!(module.fallback_policy(), DnsFallbackPolicy::STRICT);
+    }
 
     /// FakeIP is allocated and the same domain always gets the same IP.
     #[tokio::test]
@@ -237,14 +287,25 @@ mod tests {
     async fn fakeip_filter() {
         let cfg = DnsModuleConfig {
             fake_ip_enabled: true,
-            fake_ip_filter: vec!["localhost".into(), "local".into()],
+            fake_ip_filter: vec!["LOCALHOST.".into(), " local. ".into(), "".into()],
             ..Default::default()
         };
         let module = DnsModule::new(cfg).await.unwrap();
 
         assert!(module.is_filtered("localhost"));
         assert!(module.is_filtered("myhost.local"));
+        assert!(module.is_filtered("MYHOST.LOCAL."));
         assert!(!module.is_filtered("example.com"));
+        assert!(!module.is_filtered("notlocal"));
+        assert!(!module.is_filtered("local.example.com"));
+        assert_eq!(module.resolve_fake("LOCALHOST."), None);
+        assert_eq!(module.resolve_fake("myhost.LOCAL."), None);
+        assert_eq!(module.resolve_fake(""), None);
+        assert_eq!(module.resolve_fake("192.0.2.1"), None);
+        assert_eq!(module.resolve_fake("2001:db8::1"), None);
+        let fake = module.resolve_fake("EXAMPLE.COM.").unwrap();
+        assert_eq!(module.resolve_fake("example.com"), Some(fake));
+        assert_eq!(module.reverse_fake(fake), Some("example.com".into()));
     }
 
     /// DnsModule builds without panicking even with empty server list (uses system).
@@ -258,3 +319,7 @@ mod tests {
         assert!(result.is_ok());
     }
 }
+
+#[cfg(test)]
+#[path = "dns/records_tests.rs"]
+mod records_tests;

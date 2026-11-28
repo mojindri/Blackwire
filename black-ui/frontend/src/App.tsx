@@ -21,7 +21,7 @@ const emptyData: AppData = {
   capabilities: null,
   service: null,
   revisions: [],
-  routingDns: { domainStrategy: "AsIs", geoipFile: null, geositeFile: null, dnsServers: [], rules: [], balancers: [] },
+  routingDns: { domainStrategy: "AsIs", geoipFile: null, geositeFile: null, dnsServers: [], dnsFallback: { invalidUpstreams: true, routingErrors: true, routingTimeouts: true, prefetchTimeouts: false }, dnsQuery: { upstreamSelection: "adaptive", clientSubnet: "disabled" }, rules: [], balancers: [] },
   coreSettings: null
 };
 

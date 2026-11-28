@@ -147,6 +147,65 @@ pub fn parse_udp_datagram(buf: &[u8]) -> Result<(Address, &[u8], usize), ProxyEr
     ))
 }
 
+/// One complete datagram borrowed from a stream accumulator.
+pub struct ParsedUdpDatagram<'a> {
+    pub address: Address,
+    pub payload: &'a [u8],
+    pub consumed: usize,
+}
+
+/// Parse a frame from an accumulated stream buffer. Incomplete data returns
+/// `None`; invalid headers and oversized payloads fail without waiting for more.
+pub fn try_parse_udp_datagram(buf: &[u8]) -> Result<Option<ParsedUdpDatagram<'_>>, ProxyError> {
+    let Some(&atyp) = buf.first() else {
+        return Ok(None);
+    };
+    let address_len = match atyp {
+        ATYP_IPV4 => 7,
+        ATYP_IPV6 => 19,
+        ATYP_DOMAIN => {
+            let Some(&length) = buf.get(1) else {
+                return Ok(None);
+            };
+            4 + usize::from(length)
+        }
+        _ => {
+            return Err(ProxyError::Protocol(format!(
+                "Trojan UDP: unknown ATYP {atyp:#x}"
+            )))
+        }
+    };
+    if buf.len() < address_len {
+        return Ok(None);
+    }
+    // Validate the address even if the rest of the frame is still incomplete.
+    decode_socks5_address(&buf[1..address_len], atyp, "Trojan UDP")?;
+    if buf.len() < address_len + 4 {
+        return Ok(None);
+    }
+    let payload_len = u16::from_be_bytes([buf[address_len], buf[address_len + 1]]) as usize;
+    if payload_len > MAX_UDP_PAYLOAD_LEN {
+        return Err(ProxyError::Protocol(format!(
+            "Trojan UDP payload length {payload_len} exceeds Xray max {MAX_UDP_PAYLOAD_LEN}"
+        )));
+    }
+    if &buf[address_len + 2..address_len + 4] != b"\r\n" {
+        return Err(ProxyError::Protocol(
+            "Trojan UDP missing CRLF after length".into(),
+        ));
+    }
+    if buf.len() < address_len + 4 + payload_len {
+        return Ok(None);
+    }
+    parse_udp_datagram(buf).map(|(address, payload, consumed)| {
+        Some(ParsedUdpDatagram {
+            address,
+            payload,
+            consumed,
+        })
+    })
+}
+
 /// Encode a Trojan UDP datagram.
 pub fn encode_udp_datagram(dest: &Address, payload: &[u8]) -> Result<Vec<u8>, ProxyError> {
     if payload.len() > MAX_UDP_PAYLOAD_LEN {

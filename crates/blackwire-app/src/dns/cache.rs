@@ -25,6 +25,7 @@ enum CacheEntry {
     },
     /// A short-lived failed DNS result.
     Negative {
+        reason: String,
         /// When this entry expires.
         expires: Instant,
     },
@@ -33,7 +34,7 @@ enum CacheEntry {
 impl CacheEntry {
     fn expires(&self) -> Instant {
         match self {
-            CacheEntry::Positive { expires, .. } | CacheEntry::Negative { expires } => *expires,
+            CacheEntry::Positive { expires, .. } | CacheEntry::Negative { expires, .. } => *expires,
         }
     }
 }
@@ -55,74 +56,64 @@ impl DnsCache {
         }
     }
 
-    /// Look up a domain name in the cache.
-    ///
-    /// Returns `Some(ips)` if the entry exists and has not expired.
-    /// Expired entries are removed during lookup (lazy TTL eviction).
+    /// Look up successful addresses, preserving any cached negative result.
     pub fn get(&self, domain: &str) -> Option<Vec<IpAddr>> {
-        let mut cache = self.inner.lock().unwrap();
-        // `LruCache::get` promotes the entry to MRU. We clone inside the map
-        // closure so the borrow on `cache` ends before we might need `pop`.
-        let result = cache.get(domain).map(|e| {
-            if e.expires() < Instant::now() {
-                return None;
-            }
-            match e {
-                CacheEntry::Positive { ips, .. } => Some(ips.clone()),
-                CacheEntry::Negative { .. } => None,
-            }
-        });
-        match result {
-            Some(Some(ips)) => Some(ips),
-            Some(None) => {
-                // Entry was expired: remove it and return cache miss.
-                cache.pop(domain);
-                None
-            }
-            None => None,
-        }
+        self.get_result(domain)?.ok()
     }
 
-    /// Returns `true` when a failed lookup is cached and still valid.
     pub fn is_negative_cached(&self, domain: &str) -> bool {
+        matches!(self.get_result(domain), Some(Err(_)))
+    }
+
+    /// Read a positive or negative result in one cache operation.
+    pub(crate) fn get_result(&self, domain: &str) -> Option<Result<Vec<IpAddr>, String>> {
+        let key = cache_key(domain);
         let mut cache = self.inner.lock().unwrap();
-        let result = cache.get(domain).map(|e| {
-            if e.expires() < Instant::now() {
-                None
-            } else {
-                Some(matches!(e, CacheEntry::Negative { .. }))
-            }
-        });
-        match result {
-            Some(Some(is_negative)) => is_negative,
-            Some(None) => {
-                cache.pop(domain);
-                false
-            }
-            None => false,
+        if cache.peek(&key)?.expires() <= Instant::now() {
+            cache.pop(&key);
+            return None;
         }
+        Some(match cache.get(&key)? {
+            CacheEntry::Positive { ips, .. } => Ok(ips.clone()),
+            CacheEntry::Negative { reason, .. } => Err(reason.clone()),
+        })
     }
 
-    /// Insert a resolved entry into the cache.
-    ///
-    /// `ttl_secs` is how many seconds the entry should be considered valid.
-    /// When the cache is at capacity, the least-recently-used entry is evicted
-    /// automatically by the underlying `LruCache`.
+    /// Insert addresses with the supplied TTL; zero TTL invalidates any old entry.
     pub fn insert(&self, domain: &str, ips: Vec<IpAddr>, ttl_secs: u64) {
-        let expires = Instant::now() + Duration::from_secs(ttl_secs);
-        self.inner
-            .lock()
-            .unwrap()
-            .put(domain.to_string(), CacheEntry::Positive { ips, expires });
+        self.insert_result(
+            domain,
+            Ok(ips),
+            Instant::now() + Duration::from_secs(ttl_secs),
+        );
     }
 
-    /// Cache a failed DNS result briefly to avoid repeated slow failures.
     pub fn insert_negative(&self, domain: &str, ttl_secs: u64) {
-        let expires = Instant::now() + Duration::from_secs(ttl_secs);
-        self.inner
-            .lock()
-            .unwrap()
-            .put(domain.to_string(), CacheEntry::Negative { expires });
+        self.insert_result(
+            domain,
+            Err("negative cache".into()),
+            Instant::now() + Duration::from_secs(ttl_secs),
+        );
+    }
+
+    /// Store an absolute expiry so time spent resolving is never added to a TTL.
+    pub(crate) fn insert_result(
+        &self,
+        domain: &str,
+        result: Result<Vec<IpAddr>, String>,
+        expires: Instant,
+    ) {
+        let key = cache_key(domain);
+        let mut cache = self.inner.lock().unwrap();
+        if expires <= Instant::now() {
+            cache.pop(&key);
+            return;
+        }
+        let entry = match result {
+            Ok(ips) => CacheEntry::Positive { ips, expires },
+            Err(reason) => CacheEntry::Negative { reason, expires },
+        };
+        cache.put(key, entry);
     }
 
     /// Remove all expired entries.
@@ -135,7 +126,7 @@ impl DnsCache {
         let mut cache = self.inner.lock().unwrap();
         let expired: Vec<String> = cache
             .iter()
-            .filter(|(_, v)| v.expires() < now)
+            .filter(|(_, v)| v.expires() <= now)
             .map(|(k, _)| k.clone())
             .collect();
         for key in expired {
@@ -152,6 +143,11 @@ impl DnsCache {
     pub fn is_empty(&self) -> bool {
         self.inner.lock().unwrap().is_empty()
     }
+}
+
+/// Canonical name shared by real caches, FakeIP mappings, and bypass matching.
+pub(super) fn cache_key(domain: &str) -> String {
+    domain.trim_end_matches('.').to_ascii_lowercase()
 }
 
 #[cfg(test)]
@@ -194,6 +190,7 @@ mod tests {
 
         assert!(cache.is_negative_cached("missing.example.com"));
         assert!(cache.get("missing.example.com").is_none());
+        assert!(cache.is_negative_cached("MISSING.EXAMPLE.COM."));
     }
 
     #[test]
@@ -225,6 +222,19 @@ mod tests {
         cache.insert("example.com", vec![ip(1, 1, 1, 1)], 60);
         cache.insert("example.com", vec![ip(2, 2, 2, 2)], 60);
         assert_eq!(cache.get("example.com").unwrap(), vec![ip(2, 2, 2, 2)]);
+    }
+
+    #[test]
+    fn canonical_keys_and_zero_ttl_replacement_do_not_leave_stale_results() {
+        let cache = DnsCache::new(2);
+        let ips = vec![ip(192, 0, 2, 42)];
+        cache.insert("Example.COM.", ips.clone(), 60);
+        assert_eq!(cache.get("example.com"), Some(ips));
+        assert_eq!(cache.len(), 1);
+        cache.insert_negative("EXAMPLE.COM", 0);
+        assert!(cache.get("example.com").is_none());
+        assert!(!cache.is_negative_cached("example.com"));
+        assert_eq!(cache.len(), 0);
     }
 
     #[test]

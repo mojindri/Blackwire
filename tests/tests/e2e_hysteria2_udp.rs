@@ -143,23 +143,22 @@ async fn hysteria2_udp_relay_roundtrip() {
     .expect("Hysteria2 UDP connect timed out")
     .expect("Hysteria2 UDP connect failed");
 
-    let payload = b"hysteria2-udp-hello-world";
     let dest = blackwire_transport::UdpDestination::V4(Ipv4Addr::LOCALHOST, echo_port);
-
-    session
-        .send(dest, bytes::Bytes::from_static(payload))
-        .expect("send UDP datagram");
-
-    let response = timeout(Duration::from_secs(5), session.recv())
-        .await
-        .expect("UDP response timed out")
-        .expect("recv datagram failed");
-
-    assert_eq!(
-        response.data.as_ref(),
-        payload,
-        "Hysteria2 UDP echo mismatch"
-    );
+    for size in [23, 8192, 1] {
+        let payload: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        session
+            .send(dest.clone(), bytes::Bytes::from(payload.clone()))
+            .expect("send UDP datagram");
+        let response = timeout(Duration::from_secs(5), session.recv())
+            .await
+            .unwrap_or_else(|_| panic!("UDP response timed out for {size} bytes"))
+            .expect("recv datagram failed");
+        assert_eq!(
+            response.data.as_ref(),
+            payload,
+            "Hysteria2 UDP echo mismatch"
+        );
+    }
 
     let _ = std::fs::remove_file(&cert_path);
     let _ = std::fs::remove_file(&key_path);
@@ -216,4 +215,161 @@ async fn hysteria2_udp_relay_roundtrip_with_xor_fec_enabled() {
 
     let _ = std::fs::remove_file(&cert_path);
     let _ = std::fs::remove_file(&key_path);
+}
+
+#[tokio::test]
+async fn hysteria2_pooled_outbound_two_flows_roundtrip() {
+    use blackwire_app::features::OutboundHandler;
+    let hysteria_port = unused_local_port();
+    let (cert_path, key_path) = write_dev_cert_files();
+    let _server =
+        blackwire_core::Instance::from_config(server_config(hysteria_port, &cert_path, &key_path))
+            .await
+            .expect("Hysteria2 server instance");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (echo_port, echo) = spawn_udp_echo_server().await;
+    let handler = blackwire_transport::Hysteria2OutboundHandler::new_with_udp_pool(
+        client_config(hysteria_port),
+        "pooled".into(),
+    );
+    let ctx = blackwire_app::Context::default();
+    let destination = blackwire_common::Address::Domain("localhost".into(), echo_port);
+    let first = handler
+        .open_udp_session(&ctx, &destination)
+        .await
+        .unwrap()
+        .unwrap();
+    let second = handler
+        .open_udp_session(&ctx, &destination)
+        .await
+        .unwrap()
+        .unwrap();
+    first
+        .send(bytes::Bytes::from(vec![0x42; 8192]))
+        .await
+        .unwrap();
+    second
+        .send(bytes::Bytes::from_static(b"second"))
+        .await
+        .unwrap();
+    let (one, two) = timeout(Duration::from_secs(5), async {
+        tokio::join!(first.recv(), second.recv())
+    })
+    .await
+    .unwrap();
+    assert_eq!(one.unwrap().data.as_ref(), vec![0x42; 8192]);
+    assert_eq!(two.unwrap().data.as_ref(), b"second");
+    drop(first);
+    second
+        .send(bytes::Bytes::from_static(b"survivor"))
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(5), second.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .data
+            .as_ref(),
+        b"survivor"
+    );
+    drop(second);
+    drop(handler);
+    echo.abort();
+    let _ = std::fs::remove_file(cert_path);
+    let _ = std::fs::remove_file(key_path);
+}
+
+/// Replies arrive after two requests and continue without another request.
+#[tokio::test]
+async fn hysteria2_udp_persistent_source_and_delayed_extra_empty_replies() {
+    struct Cleanup {
+        cert: String,
+        key: String,
+        task: tokio::task::JoinHandle<()>,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            self.task.abort();
+            let _ = std::fs::remove_file(&self.cert);
+            let _ = std::fs::remove_file(&self.key);
+        }
+    }
+    timeout(Duration::from_secs(15), async {
+        let port = unused_local_port();
+        let (cert, key) = write_dev_cert_files();
+        let server = blackwire_core::Instance::from_config(server_config(port, &cert, &key))
+            .await
+            .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination = blackwire_transport::UdpDestination::V4(
+            Ipv4Addr::LOCALHOST,
+            socket.local_addr().unwrap().port(),
+        );
+        let (seen, mut received) = tokio::sync::mpsc::channel(2);
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
+        let task = tokio::spawn(async move {
+            let mut buffer = [0; 1024];
+            let (n, first) = socket.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..n], b"first");
+            seen.send(first).await.unwrap();
+            let (n, second) = socket.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..n], b"second");
+            assert_eq!(first, second, "requests must share an upstream session");
+            seen.send(second).await.unwrap();
+            gate.notified().await;
+            for data in [
+                b"delayed".as_slice(),
+                &[5; 8192],
+                b"".as_slice(),
+                b"extra".as_slice(),
+            ] {
+                socket.send_to(data, first).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+        let mut cleanup = Cleanup { cert, key, task };
+        let session = blackwire_transport::Hysteria2UdpSession::connect(&client_config(port))
+            .await
+            .unwrap();
+        session
+            .send(destination.clone(), bytes::Bytes::from_static(b"first"))
+            .unwrap();
+        let first_source = received.recv().await.unwrap();
+        session
+            .send(destination.clone(), bytes::Bytes::from_static(b"second"))
+            .unwrap();
+        assert_eq!(received.recv().await.unwrap(), first_source);
+        release.notify_one();
+        for (id, expected) in [
+            b"delayed".as_slice(),
+            &[5; 8192],
+            b"".as_slice(),
+            b"extra".as_slice(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let reply = session.recv().await.unwrap();
+            assert_eq!(reply.data.as_ref(), expected);
+            assert_eq!(reply.dest, destination);
+            assert_eq!(reply.packet_id, id as u16);
+        }
+        (&mut cleanup.task).await.unwrap();
+        drop(session);
+        drop(server);
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("instance drop releases Hysteria2 listener");
+    })
+    .await
+    .expect("persistent Hysteria2 fixture must finish");
 }

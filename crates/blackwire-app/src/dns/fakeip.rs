@@ -1,9 +1,10 @@
 //! FakeIP pool — assigns synthetic IP addresses to domain names.
 //!
-//! In TUN/transparent-proxy mode, the proxy intercepts all DNS queries and
-//! returns a "fake" IP from a reserved range (`198.18.0.0/15` by default).
-//! When traffic arrives at that fake IP, the proxy looks up the original domain
-//! and connects to the real destination.
+//! This allocator supports synthetic answers from a reserved range
+//! (`198.18.0.0/15` by default). `DnsModule` owns interception/filter policy;
+//! this primitive does not start a DNS listener or apply bypass filters.
+//! When dispatched traffic arrives at a known fake IP, the module can recover
+//! the original domain for a real destination lookup.
 //!
 //! # Pool management
 //!
@@ -42,6 +43,10 @@ impl FakeIpPool {
         let network_u32 = u32::from(network.network());
         let broadcast_u32 = u32::from(network.broadcast());
         let pool_size = (broadcast_u32 - network_u32).saturating_sub(1) as usize;
+        anyhow::ensure!(
+            pool_size > 0,
+            "FakeIP CIDR '{cidr}' has no usable host addresses"
+        );
         let cap = NonZeroUsize::new(pool_size.max(1)).expect("pool capacity");
         Ok(Self {
             network,
@@ -54,7 +59,9 @@ impl FakeIpPool {
         })
     }
 
-    /// Allocate or retrieve the fake IP for `domain`.
+    /// Allocate or retrieve the fake IP for `domain` (allocator primitive).
+    /// Policy consumers should call `DnsModule::resolve_fake` or
+    /// `DnsModule::resolve_intercepted` to enforce bypass and name normalization.
     pub fn allocate(&self, domain: &str) -> Ipv4Addr {
         // `LruCache<String, _>::get` borrows the key as `&str`, so the cache-hit
         // fast path can promote the entry without allocating a `String`.
@@ -131,6 +138,15 @@ impl FakeIpPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_rejects_ranges_without_usable_hosts() {
+        for cidr in ["198.18.0.0/31", "198.18.0.1/32", "255.255.255.255/32"] {
+            assert!(FakeIpPool::new(cidr).is_err());
+        }
+        let pool = FakeIpPool::new("198.18.0.0/30").unwrap();
+        assert!(pool.is_fake(pool.allocate("example.test")));
+    }
 
     #[test]
     fn allocate_returns_stable_ip() {

@@ -25,6 +25,9 @@ pub mod inbound;
 pub mod kdf;
 pub mod outbound;
 pub mod stream;
+pub(crate) mod udp;
+pub mod udp_session;
+pub use udp_session::open_vmess_udp_session;
 
 pub use inbound::{VmessInbound, VmessUser, VmessUserRegistry};
 pub use outbound::{

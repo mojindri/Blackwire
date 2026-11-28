@@ -11,6 +11,7 @@ name = "blackwire-client"
 path = "src/main.rs"
 
 [dependencies]
+blackwire-app = { path = "../blackwire-app" }
 blackwire-common = { path = "../blackwire-common" }
 blackwire-config = { path = "../blackwire-config" }
 blackwire-core = { path = "../blackwire-core" }
@@ -23,4 +24,3 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 validator.workspace = true
-

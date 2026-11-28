@@ -1,0 +1,24 @@
+{
+  "checks": [],
+  "phases": [],
+  "traffic": {
+    "sent": 0,
+    "received": 0,
+    "missed": 0,
+    "unfinished": 0
+  },
+  "fresh_timeouts": [],
+  "held_timeouts": [],
+  "setup_timeouts": [],
+  "fixture": "real CLI + disposable MySQL + external TUIC peer",
+  "success": false,
+  "drop_every": 50,
+  "retire_under_loss": true,
+  "force_retirement_drops": true,
+  "error": "RuntimeError('/path/to/user/Blackwire/target/debug/blackwire exited 1: Database error: connecting to MySQL control plane: error communicating with database: expected to read 4 bytes, got 0 bytes at EOF: expected to read 4 bytes, got 0 bytes at EOF\\n ')",
+  "binaries": {
+    "/path/to/user/Blackwire/target/debug/blackwire": "3062e8f8e154e243a8db320661ae91eb873fd549400e170052fbfb83236a0311",
+    "/opt/homebrew/Cellar/sing-box/1.13.13/bin/sing-box": "c7c0317f33cf30a253b3efbe206cd9094d35f40242ae029999c3855e49a46bd9"
+  },
+  "strict_deadlines_passed": true
+}

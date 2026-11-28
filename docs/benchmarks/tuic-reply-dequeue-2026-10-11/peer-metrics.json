@@ -1,0 +1,82 @@
+[
+  {
+    "run": "dequeue5",
+    "profile": "delay-only",
+    "queues": 4,
+    "dequeues": 1580,
+    "min_dequeue_gap_ms": 5.002,
+    "cubic_window_cuts": 0,
+    "observed_spurious_losses": 0,
+    "observed_spurious_window_cuts": 0
+  },
+  {
+    "run": "dequeue5",
+    "profile": "reorder-only",
+    "queues": 4,
+    "dequeues": 1578,
+    "min_dequeue_gap_ms": 5.003,
+    "cubic_window_cuts": 44,
+    "observed_spurious_losses": 155,
+    "observed_spurious_window_cuts": 25
+  },
+  {
+    "run": "dequeue5",
+    "profile": "delay-jitter",
+    "queues": 4,
+    "dequeues": 1510,
+    "min_dequeue_gap_ms": 5.002,
+    "cubic_window_cuts": 111,
+    "observed_spurious_losses": 320,
+    "observed_spurious_window_cuts": 100
+  },
+  {
+    "run": "dequeue5",
+    "profile": "delay-jitter-loss",
+    "queues": 4,
+    "dequeues": 1306,
+    "min_dequeue_gap_ms": 5.006,
+    "cubic_window_cuts": 114,
+    "observed_spurious_losses": 262,
+    "observed_spurious_window_cuts": 84
+  },
+  {
+    "run": "dequeue5-repeat",
+    "profile": "delay-only",
+    "queues": 4,
+    "dequeues": 1580,
+    "min_dequeue_gap_ms": 5.002,
+    "cubic_window_cuts": 0,
+    "observed_spurious_losses": 0,
+    "observed_spurious_window_cuts": 0
+  },
+  {
+    "run": "dequeue5-repeat",
+    "profile": "reorder-only",
+    "queues": 4,
+    "dequeues": 1578,
+    "min_dequeue_gap_ms": 5.005,
+    "cubic_window_cuts": 46,
+    "observed_spurious_losses": 149,
+    "observed_spurious_window_cuts": 26
+  },
+  {
+    "run": "dequeue5-repeat",
+    "profile": "delay-jitter",
+    "queues": 4,
+    "dequeues": 1470,
+    "min_dequeue_gap_ms": 5.002,
+    "cubic_window_cuts": 119,
+    "observed_spurious_losses": 327,
+    "observed_spurious_window_cuts": 102
+  },
+  {
+    "run": "dequeue5-repeat",
+    "profile": "delay-jitter-loss",
+    "queues": 4,
+    "dequeues": 1378,
+    "min_dequeue_gap_ms": 5.008,
+    "cubic_window_cuts": 125,
+    "observed_spurious_losses": 266,
+    "observed_spurious_window_cuts": 102
+  }
+]

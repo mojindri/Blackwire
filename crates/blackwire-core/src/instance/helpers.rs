@@ -139,12 +139,16 @@ pub(crate) async fn build_dns_module(
         .map(|cfg| cfg.pool.clone())
         .unwrap_or_else(|| "198.18.0.0/15".to_string());
 
-    let module = DnsModule::new(DnsModuleConfig {
-        servers: dns.servers.clone(),
-        fake_ip_enabled,
-        fake_ip_range,
-        fake_ip_filter: vec!["localhost".into()],
-    })
+    let module = DnsModule::new_with_policy(
+        DnsModuleConfig {
+            servers: dns.servers.clone(),
+            fake_ip_enabled,
+            fake_ip_range,
+            fake_ip_filter: vec!["localhost".into()],
+        },
+        dns.fallback,
+        dns.query,
+    )
     .await
     .map_err(|e| anyhow::anyhow!("building DNS module: {e}"))?;
 
@@ -423,4 +427,24 @@ pub(crate) fn parse_port_ranges(s: &str) -> Result<Vec<(u16, u16)>> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod dns_policy_tests {
+    use super::*;
+    use blackwire_config::schema::{DnsConfig, DnsFallbackPolicy};
+
+    #[tokio::test]
+    async fn configured_fallback_policy_reaches_runtime_dns_construction() {
+        let mut config = DnsConfig {
+            servers: vec!["udp://127.0.0.1:invalid".into()],
+            ..Default::default()
+        };
+        assert!(build_dns_module(Some(&config)).await.is_ok());
+        config.fallback = DnsFallbackPolicy::STRICT;
+        assert!(build_dns_module(Some(&config)).await.is_err());
+        config.servers = vec!["127.0.0.1".into()];
+        let module = build_dns_module(Some(&config)).await.unwrap().unwrap();
+        assert_eq!(module.fallback_policy(), DnsFallbackPolicy::STRICT);
+    }
 }

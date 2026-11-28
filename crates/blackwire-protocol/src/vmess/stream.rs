@@ -158,6 +158,9 @@ impl SizeMask {
 /// - `new_bidir()`: separate keys — use this when one peer is xray/sing-box
 pub struct VmessStream {
     inner: BoxedStream,
+    datagram_mode: bool,
+    read_datagrams: u32,
+    write_datagrams: u32,
 
     read_cipher: BodyCipher,
     read_iv: [u8; 16],
@@ -238,6 +241,9 @@ impl VmessStream {
         };
         Self {
             inner,
+            datagram_mode: false,
+            read_datagrams: 0,
+            write_datagrams: 0,
             read_cipher: BodyCipher::new(security, read_key),
             read_iv: *read_iv,
             read_counter: 0,
@@ -260,6 +266,21 @@ impl VmessStream {
             write_global_padding: options & REQUEST_OPTION_GLOBAL_PADDING != 0,
             write_buf: vmess_buffer_pool().acquire(MAX_CHUNK_SIZE + 256),
         }
+    }
+
+    /// Preserve complete UDP chunks and detect truncated records. Never mix this
+    /// mode with reads using small byte-stream buffers.
+    pub fn into_datagram_mode(mut self) -> Self {
+        self.datagram_mode = true;
+        self
+    }
+
+    /// Keep each packet within Xray's 2048-byte body buffer, including framing.
+    pub fn max_datagram_payload(&self) -> usize {
+        2048 - 2
+            - self.write_cipher.overhead()
+            - self.write_size_cipher.as_ref().map_or(0, |c| c.overhead())
+            - if self.write_global_padding { 63 } else { 0 }
     }
 
     fn next_read_padding_len(&mut self) -> usize {
@@ -389,6 +410,12 @@ impl VmessStream {
             (size, padding_len)
         };
 
+        if self.datagram_mode && self.read_datagrams >= 65536 {
+            return Some(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "VMess UDP nonce exhausted",
+            )));
+        }
         let overhead = self.read_cipher.overhead();
 
         if size < overhead + padding_len {
@@ -427,6 +454,9 @@ impl VmessStream {
             )));
         }
         self.read_counter = self.read_counter.wrapping_add(1);
+        if self.datagram_mode {
+            self.read_datagrams += 1;
+        }
 
         // Plaintext now lives in decrypt_scratch; reset the read cursor. An empty
         // plaintext signals EOF (matches Xray body reader) and is surfaced by the
@@ -436,6 +466,16 @@ impl VmessStream {
     }
 
     fn append_encrypted_chunk(&mut self, dst: &mut BytesMut, data: &[u8]) -> io::Result<()> {
+        if self.datagram_mode
+            && (data.is_empty()
+                || data.len() > self.max_datagram_payload()
+                || self.write_datagrams >= 65536)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "VMess UDP empty/oversized packet or exhausted nonce",
+            ));
+        }
         let nonce_arr = chunk_nonce(self.write_counter, &self.write_iv);
         let padding_len = self.next_write_padding_len();
         let size = data.len() + self.write_cipher.overhead() + padding_len;
@@ -459,6 +499,9 @@ impl VmessStream {
                 )
             })?;
         self.write_counter = self.write_counter.wrapping_add(1);
+        if self.datagram_mode {
+            self.write_datagrams += 1;
+        }
         if padding_len > 0 {
             let start = dst.len();
             dst.resize(start + padding_len, 0);
@@ -486,6 +529,12 @@ impl AsyncRead for VmessStream {
             if self.read_scratch_pos < self.decrypt_scratch.len() {
                 let me = self.as_mut().get_mut();
                 let avail = &me.decrypt_scratch[me.read_scratch_pos..];
+                if me.datagram_mode && avail.len() > buf.remaining() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "VMess UDP receive buffer too small",
+                    )));
+                }
                 let n = avail.len().min(buf.remaining());
                 buf.put_slice(&avail[..n]);
                 me.read_scratch_pos += n;
@@ -525,6 +574,12 @@ impl AsyncRead for VmessStream {
                 }
             };
             if filled == 0 {
+                if me.datagram_mode && (!me.read_raw_buf.is_empty() || me.read_pending.is_some()) {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated VMess UDP chunk",
+                    )));
+                }
                 return Poll::Ready(Ok(()));
             }
             // SAFETY: poll_read initialized `filled` bytes in the spare capacity.
@@ -633,6 +688,36 @@ impl AsyncWrite for VmessStream {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn udp_stops_before_reusing_body_nonce() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, mut peer) = tokio::io::duplex(1024);
+        let key = [0x11; 16];
+        let iv = [0x22; 16];
+        let mut stream = super::VmessStream::new(Box::new(client), &key, &iv).into_datagram_mode();
+        stream.write_counter = u16::MAX;
+        stream.write_datagrams = 65535;
+        stream.write_all(b"last").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut wire = [0; 22];
+        peer.read_exact(&mut wire).await.unwrap();
+        assert_eq!(&wire[..2], &[0, 20]);
+        let cipher = super::BodyCipher::new(super::Security::Aes128Gcm, &key);
+        let mut payload = wire[2..].to_vec();
+        cipher
+            .decrypt_in_place(&super::chunk_nonce(u16::MAX, &iv), &mut payload)
+            .unwrap();
+        assert_eq!(payload, b"last");
+        assert!(stream.write_all(b"must fail").await.is_err());
+        stream.read_counter = u16::MAX;
+        stream.read_datagrams = 65535;
+        peer.write_all(&wire).await.unwrap();
+        let mut packet = [0; 65535];
+        assert_eq!(stream.read(&mut packet).await.unwrap(), 4);
+        peer.write_all(&wire).await.unwrap();
+        assert!(stream.read(&mut packet).await.is_err());
+    }
+
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

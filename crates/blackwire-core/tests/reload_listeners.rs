@@ -220,3 +220,18 @@ fn handover_is_used_for_metrics_service_changes() {
     new.metrics_addr = Some("127.0.0.1:19090".into());
     assert!(requires_instance_handover(&old, &new));
 }
+
+#[test]
+fn udp_pool_policy_changes_require_prepared_handover() {
+    for protocol in [Protocol::Tuic, Protocol::Hysteria2] {
+        let mut old = minimal_config(1080);
+        old.outbounds[0].protocol = protocol;
+        assert!(!requires_instance_handover(&old, &old));
+        let mut pooled = old.clone();
+        pooled.outbounds[0].settings.udp_pool_enabled = Some(true);
+        assert!(requires_instance_handover(&old, &pooled));
+        let mut dedicated = pooled.clone();
+        dedicated.outbounds[0].settings.udp_pool_enabled = Some(false);
+        assert!(requires_instance_handover(&pooled, &dedicated));
+    }
+}

@@ -13,6 +13,10 @@ pub struct StreamSettingsConfig {
     #[serde(default)]
     pub security: SecurityType,
 
+    /// Outbound TCP socket policy. Unsupported scopes fail validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sockopt: Option<SocketOptionsConfig>,
+
     /// TLS-specific settings.
     #[serde(
         default,
@@ -74,6 +78,10 @@ pub struct StreamSettingsConfig {
 /// TLS configuration used when `security = "tls"`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TlsConfig {
+    /// Optional client fingerprint; omitted/native preserves rustls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+
     /// Server name (SNI) to present during the TLS handshake.
     #[serde(
         default,
@@ -138,7 +146,8 @@ pub struct RealityConfig {
     #[serde(default, rename = "shortId", skip_serializing_if = "String::is_empty")]
     pub short_id: String,
 
-    /// TLS fingerprint to mimic.
+    /// REALITY client profile: `chrome` or `chrome-131`.
+    /// Other names are rejected when constructing the outbound.
     #[serde(default = "default_fingerprint")]
     pub fingerprint: String,
 
@@ -547,4 +556,176 @@ pub struct ShadowTlsConfig {
 
 fn default_shadowtls_version() -> u8 {
     3
+}
+
+/// Validated subset of shared socket controls. No unsupported platform knob is ignored.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct SocketOptionsConfig {
+    pub routing_mark: Option<u32>,
+    pub tcp_fast_open: bool,
+    pub nodelay: Option<bool>,
+    pub recv_buffer_size: Option<u32>,
+    pub send_buffer_size: Option<u32>,
+    pub connect_timeout_ms: Option<u64>,
+    pub keepalive: Option<SocketKeepaliveConfig>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SocketKeepaliveConfig {
+    pub idle_secs: u32,
+    pub interval_secs: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u32>,
+}
+impl SocketOptionsConfig {
+    pub fn validate_platform(&self, platform: &str) -> Result<(), String> {
+        if !matches!(platform, "linux" | "macos" | "windows") {
+            return Err(format!("socket controls are not supported on {platform}"));
+        }
+        if platform != "linux" && (self.routing_mark.is_some() || self.tcp_fast_open) {
+            return Err("routingMark and tcpFastOpen require Linux".into());
+        }
+        if self
+            .connect_timeout_ms
+            .is_some_and(|value| value == 0 || value > 3_600_000)
+            || self.recv_buffer_size == Some(0)
+            || self.send_buffer_size == Some(0)
+        {
+            return Err(
+                "socket buffers must be positive and connectTimeoutMs must be 1..3600000".into(),
+            );
+        }
+        if self.keepalive.as_ref().is_some_and(|value| {
+            value.idle_secs == 0
+                || value.idle_secs > 86400
+                || value.interval_secs == 0
+                || value.interval_secs > 3600
+                || value
+                    .retries
+                    .is_some_and(|retries| retries == 0 || retries > 255)
+        }) {
+            return Err("keepalive idleSecs must be 1..86400, intervalSecs 1..3600 and optional retries 1..255".into());
+        }
+        if platform != "linux"
+            && self
+                .keepalive
+                .as_ref()
+                .is_some_and(|value| value.retries.is_some())
+        {
+            return Err("keepalive retries are not exposed on this platform".into());
+        }
+        Ok(())
+    }
+}
+
+impl StreamSettingsConfig {
+    pub fn validate_socket_scope(
+        &self,
+        protocol: &super::Protocol,
+        inbound: bool,
+    ) -> Result<(), String> {
+        let Some(socket) = &self.sockopt else {
+            return Ok(());
+        };
+        if inbound
+            || !super::protocol_capabilities(protocol).outbound_stream_wrappers
+            || self.network != NetworkType::Tcp
+            || !matches!(
+                self.security,
+                SecurityType::None | SecurityType::Tls | SecurityType::ShadowTls
+            )
+        {
+            return Err("sockopt requires an outbound VLESS/Trojan/VMess TCP stream with none/TLS/ShadowTLS security".into());
+        }
+        socket.validate_platform(std::env::consts::OS)
+    }
+}
+
+impl StreamSettingsConfig {
+    pub fn validate_browser_tls_scope(
+        &self,
+        protocol: &super::Protocol,
+        inbound: bool,
+    ) -> Result<(), String> {
+        let Some(name) = self
+            .tls_settings
+            .as_ref()
+            .and_then(|tls| tls.fingerprint.as_deref())
+        else {
+            return Ok(());
+        };
+        if name == "native" {
+            return Ok(());
+        }
+        if name.len() > 64 {
+            return Err("TLS fingerprint name exceeds 64 bytes".into());
+        }
+        if !matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "chrome" | "chrome-131"
+        ) {
+            return Err(format!("unsupported TLS fingerprint {name}"));
+        }
+        if inbound
+            || self.security != SecurityType::Tls
+            || self.network != NetworkType::Tcp
+            || !super::protocol_capabilities(protocol).outbound_stream_wrappers
+        {
+            return Err(
+                "browser TLS profiles require an outbound VLESS/Trojan/VMess TLS-over-TCP stream"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod socket_policy_tests {
+    use super::*;
+    #[test]
+    fn platform_matrix_rejects_ignored_controls_and_bad_ranges() {
+        let policy = SocketOptionsConfig {
+            routing_mark: Some(0),
+            ..Default::default()
+        };
+        assert!(policy.validate_platform("linux").is_ok());
+        for platform in ["macos", "windows", "freebsd"] {
+            assert!(policy.validate_platform(platform).is_err());
+        }
+        for value in [
+            serde_json::json!({"connectTimeoutMs":0}),
+            serde_json::json!({"recvBufferSize":0}),
+            serde_json::json!({"keepalive":{"idleSecs":1,"intervalSecs":0,"retries":1}}),
+        ] {
+            let policy: SocketOptionsConfig = serde_json::from_value(value).unwrap();
+            assert!(policy.validate_platform("linux").is_err());
+        }
+        assert!(serde_json::from_value::<SocketOptionsConfig>(
+            serde_json::json!({"nodelaay":false})
+        )
+        .is_err());
+    }
+    #[test]
+    fn socket_policy_roundtrips_and_rejects_unwired_scopes() {
+        let settings: StreamSettingsConfig = serde_json::from_value(serde_json::json!({"sockopt":{"nodelay":false,"connectTimeoutMs":250,"sendBufferSize":65536}})).unwrap();
+        let value = serde_json::to_value(&settings).unwrap();
+        let restored: StreamSettingsConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.sockopt.unwrap().nodelay, Some(false));
+        assert!(settings
+            .validate_socket_scope(&super::super::Protocol::Vless, false)
+            .is_ok());
+        assert!(settings
+            .validate_socket_scope(&super::super::Protocol::Vless, true)
+            .is_err());
+        assert!(settings
+            .validate_socket_scope(&super::super::Protocol::Tuic, false)
+            .is_err());
+        let mut unsupported = settings;
+        unsupported.network = NetworkType::Ws;
+        assert!(unsupported
+            .validate_socket_scope(&super::super::Protocol::Vless, false)
+            .is_err());
+    }
 }

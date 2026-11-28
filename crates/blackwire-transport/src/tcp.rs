@@ -29,32 +29,15 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use socket2::{SockRef, TcpKeepalive};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, error, info, warn};
 
 use blackwire_app::features::ConnectionHandler;
-use blackwire_common::{BoxedStream, ProxyError, TCP_CONNECT_TIMEOUT};
+use blackwire_common::{BoxedStream, Dialer, KeepaliveConfig, ProxyError, SocketConfig};
 
 #[cfg(target_os = "linux")]
 const TCP_FASTOPEN: libc::c_int = 23;
-#[cfg(target_os = "linux")]
-const TCP_FASTOPEN_CONNECT: libc::c_int = 30;
-const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
-const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
-#[cfg(any(
-    target_os = "android",
-    target_os = "dragonfly",
-    target_os = "freebsd",
-    target_os = "fuchsia",
-    target_os = "illumos",
-    target_os = "linux",
-    target_os = "netbsd",
-    target_os = "openbsd"
-))]
-const TCP_KEEPALIVE_RETRIES: u32 = 4;
-
 /// Configuration for the TCP transport.
 #[derive(Debug, Clone, Default)]
 pub struct TcpConfig {
@@ -329,32 +312,32 @@ impl TcpServerTransport {
 
     /// Apply TCP socket options to an accepted stream.
     fn apply_socket_opts(stream: &TcpStream) -> std::io::Result<()> {
-        let sock = SockRef::from(stream);
-
-        // TCP_NODELAY: disable Nagle's algorithm.
-        // Without this, the OS buffers small writes and sends them together.
-        // For proxy traffic this adds latency — we want each write sent immediately.
-        sock.set_tcp_nodelay(true)?;
-        sock.set_keepalive(true)?;
-        let _ = sock.set_tcp_keepalive(&tcp_keepalive_config());
-
-        Ok(())
+        SocketConfig {
+            keepalive: Some(KeepaliveConfig::default()),
+            ..SocketConfig::default()
+        }
+        .apply_stream_options(stream)
     }
 }
 
 /// Client-side TCP transport: dials outbound connections.
 pub struct TcpClientTransport {
-    // `config` is only read on Linux today because the only client-side option
-    // we currently apply from it is `SO_MARK`. Keep the field on all platforms
-    // so the public struct layout and constructor stay the same.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    config: TcpConfig,
+    dialer: Dialer,
 }
 
 impl TcpClientTransport {
     /// Create a new TCP client transport with the given config.
     pub fn new(config: TcpConfig) -> Self {
-        Self { config }
+        Self {
+            dialer: Dialer::new(SocketConfig {
+                routing_mark: config.so_mark,
+                tcp_fast_open: config.tcp_fast_open,
+                recv_buffer_size: Some(4 * 1024 * 1024),
+                send_buffer_size: Some(4 * 1024 * 1024),
+                keepalive: Some(KeepaliveConfig::default()),
+                ..SocketConfig::default()
+            }),
+        }
     }
 
     /// Dial a TCP connection to `addr` and return it as a `BoxedStream`.
@@ -366,87 +349,9 @@ impl TcpClientTransport {
     /// # Arguments
     /// * `addr` — the remote address to connect to
     pub async fn dial(&self, addr: SocketAddr) -> Result<BoxedStream, ProxyError> {
-        use tokio::net::TcpSocket;
-
-        let socket = if addr.is_ipv6() {
-            TcpSocket::new_v6()
-        } else {
-            TcpSocket::new_v4()
-        }
-        .map_err(ProxyError::Io)?;
-
-        // Set SO_MARK *before* connect so the TCP SYN carries the routing mark.
-        // Xray uses net.Dialer.Control for the same reason — the callback runs
-        // after socket creation but before the kernel sends the SYN.
-        #[cfg(target_os = "linux")]
-        if let Some(mark) = self.config.so_mark {
-            use nix::sys::socket::{setsockopt, sockopt::Mark};
-            setsockopt(&socket, Mark, &mark)
-                .map_err(|e| ProxyError::Transport(format!("SO_MARK failed: {e}")))?;
-        }
-
-        socket.set_nodelay(true).map_err(ProxyError::Io)?;
-        let _ = socket.set_recv_buffer_size(4 * 1024 * 1024);
-        let _ = socket.set_send_buffer_size(4 * 1024 * 1024);
-
-        // Enable TCP Fast Open (client side): data is piggybacked on the SYN packet,
-        // saving one RTT for the first byte. Requires Linux 4.11+; silently ignored otherwise.
-        #[cfg(target_os = "linux")]
-        if self.config.tcp_fast_open {
-            use std::os::unix::io::AsRawFd;
-            let optval: libc::c_int = 1;
-            unsafe {
-                libc::setsockopt(
-                    socket.as_raw_fd(),
-                    libc::IPPROTO_TCP,
-                    TCP_FASTOPEN_CONNECT,
-                    &optval as *const libc::c_int as *const libc::c_void,
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                );
-            }
-        }
-
-        let stream = match tokio::time::timeout(TCP_CONNECT_TIMEOUT, socket.connect(addr)).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => return Err(ProxyError::Io(e)),
-            Err(_) => return Err(ProxyError::Timeout),
-        };
-        TcpServerTransport::apply_socket_opts(&stream).map_err(ProxyError::Io)?;
+        let stream = self.dialer.dial(addr).await?;
 
         debug!(addr = %addr, "TCP outbound connected");
         Ok(Box::new(stream))
     }
-}
-
-fn tcp_keepalive_config() -> TcpKeepalive {
-    let keepalive = TcpKeepalive::new().with_time(TCP_KEEPALIVE_IDLE);
-    #[cfg(any(
-        target_os = "android",
-        target_os = "dragonfly",
-        target_os = "freebsd",
-        target_os = "fuchsia",
-        target_os = "illumos",
-        target_os = "ios",
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "tvos",
-        target_os = "visionos",
-        target_os = "watchos",
-        target_os = "windows"
-    ))]
-    let keepalive = keepalive.with_interval(TCP_KEEPALIVE_INTERVAL);
-    #[cfg(any(
-        target_os = "android",
-        target_os = "dragonfly",
-        target_os = "freebsd",
-        target_os = "fuchsia",
-        target_os = "illumos",
-        target_os = "linux",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    ))]
-    let keepalive = keepalive.with_retries(TCP_KEEPALIVE_RETRIES);
-    keepalive
 }

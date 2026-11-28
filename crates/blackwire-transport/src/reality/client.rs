@@ -57,8 +57,9 @@ use tokio::time::timeout;
 use tracing::debug;
 use x25519_dalek::{PublicKey, StaticSecret};
 
+use crate::security::SecurityLayer;
 use blackwire_common::{tcp_connect, BoxedStream, ProxyError};
-use blackwire_tls::ClientHelloBuilder;
+use blackwire_tls::{ClientHelloBuilder, FingerprintProfile};
 
 use super::{
     tls13::{complete_tls13_handshake, Tls13Stream},
@@ -82,7 +83,7 @@ pub struct RealityClientConfig {
     /// The cover-domain SNI to place in the ClientHello.
     pub sni: String,
 
-    /// Which browser fingerprint profile to use. Currently supports Chrome.
+    /// Built-in profile name: `chrome` or `chrome-131`; unknown names are rejected.
     pub fingerprint: String,
 }
 
@@ -97,6 +98,13 @@ impl RealityClient {
         Self { config }
     }
 
+    /// Validate profile selection during application construction.
+    pub fn try_new(config: RealityClientConfig) -> Result<Self, ProxyError> {
+        FingerprintProfile::named(&config.fingerprint)
+            .map_err(|e| ProxyError::Protocol(e.to_string()))?;
+        Ok(Self::new(config))
+    }
+
     /// Connect to the REALITY server and complete the full TLS 1.3 handshake.
     ///
     /// After sending the REALITY-authenticated ClientHello, we continue
@@ -104,9 +112,20 @@ impl RealityClient {
     /// so that `hs.c.isHandshakeComplete` is true on the Xray side.  The
     /// returned stream is ready for application-data I/O.
     pub async fn dial(&self) -> Result<BoxedStream, ProxyError> {
-        let mut tcp = tcp_connect(self.config.server).await?;
-        tcp.set_nodelay(true)?;
+        // Also protect callers using the legacy infallible constructor: reject
+        // unsupported selection before opening a network connection.
+        FingerprintProfile::named(&self.config.fingerprint)
+            .map_err(|e| ProxyError::Protocol(e.to_string()))?;
+        let tcp = tcp_connect(self.config.server).await?;
+        self.handshake(Box::new(tcp)).await
+    }
+}
 
+#[async_trait::async_trait]
+impl SecurityLayer for RealityClient {
+    async fn handshake(&self, mut tcp: BoxedStream) -> Result<BoxedStream, ProxyError> {
+        let profile = FingerprintProfile::named(&self.config.fingerprint)
+            .map_err(|e| ProxyError::Protocol(e.to_string()))?;
         debug!(server = %self.config.server, sni = %self.config.sni, "REALITY dial");
 
         // Generate a StaticSecret so we can do two DH operations:
@@ -126,7 +145,7 @@ impl RealityClient {
             // `ThreadRng` is not Send, so keep it inside this small scope.
             // Nothing from this block may live across the later `write_all().await`.
             let mut rng = rand::rng();
-            let builder = ClientHelloBuilder::chrome_131();
+            let builder = ClientHelloBuilder::new(profile);
             builder.build_with_additional_key_share(
                 &self.config.sni,
                 &random,
@@ -175,7 +194,7 @@ impl RealityClient {
         .map_err(|_| ProxyError::Timeout)??;
 
         debug!(server = %self.config.server, "REALITY TLS 1.3 handshake complete");
-        Ok(Box::new(Tls13Stream::new(Box::new(tcp), app_keys)))
+        Ok(Box::new(Tls13Stream::new(tcp, app_keys)))
     }
 }
 
@@ -299,4 +318,42 @@ fn encrypt_reality_token(
     output
         .try_into()
         .map_err(|_| ProxyError::Protocol("REALITY token encryption length mismatch".into()))
+}
+
+#[cfg(test)]
+mod profile_selection_tests {
+    use super::*;
+
+    fn config(server: SocketAddr, fingerprint: &str) -> RealityClientConfig {
+        RealityClientConfig {
+            server,
+            server_public_key: [0; 32],
+            short_id: vec![1],
+            sni: "example.com".into(),
+            fingerprint: fingerprint.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_profile_fails_before_dial_or_handshake_io() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(RealityClient::try_new(config(addr, "firefox")).is_err());
+        assert!(RealityClient::try_new(config(addr, "chrome-131")).is_ok());
+        let legacy = RealityClient::new(config(addr, "firefox"));
+        assert!(matches!(legacy.dial().await, Err(ProxyError::Protocol(_))));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
+        );
+        let (stream, mut peer) = tokio::io::duplex(64);
+        assert!(matches!(
+            legacy.handshake(Box::new(stream)).await,
+            Err(ProxyError::Protocol(_))
+        ));
+        let mut byte = [0];
+        use tokio::io::AsyncReadExt;
+        assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
+    }
 }

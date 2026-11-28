@@ -6,7 +6,7 @@
 
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         atomic::{AtomicU16, AtomicUsize, Ordering},
         Arc,
@@ -17,15 +17,19 @@ use std::{
 use anyhow::{Context as _, Result};
 use arc_swap::ArcSwap;
 use blackwire_app::{
-    context::Context, dispatcher::Dispatcher, features::OutboundHandler, runtime_stats,
-    user_limits::UserConnectionLimiter, wait_for_user_write_budget, UserBandwidthDirection,
+    context::Context,
+    dispatcher::Dispatcher,
+    features::{OutboundHandler, UdpOutboundResponse, UdpOutboundSession},
+    runtime_stats,
+    user_limits::UserConnectionLimiter,
+    wait_for_user_write_budget, UserBandwidthDirection,
 };
 use blackwire_common::{Address, BoxedStream, ProxyError, ReunionStream};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use dashmap::DashMap;
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
+#[cfg(test)]
+use tokio::net::UdpSocket;
 use tokio::{
-    net::UdpSocket,
     sync::{Mutex, OwnedSemaphorePermit, Semaphore},
     time::timeout,
 };
@@ -50,13 +54,14 @@ const ADDR_IPV6: u8 = 0x02;
 const ADDR_NONE: u8 = 0xff;
 
 const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(5);
-const UDP_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 const UDP_SESSION_IDLE: Duration = Duration::from_secs(60);
 const MAX_CONNECTIONS: usize = 1024;
 const MAX_CLIENT_SESSIONS: usize = 8;
 const MAX_UDP_SESSIONS_PER_CONN: usize = 512;
 const MAX_UDP_WORKERS_PER_CONN: usize = 256;
-const MAX_PACKET_SIZE: usize = 64 * 1024;
+
+mod udp_pool;
+mod udp_relay;
 
 const TUIC_UDP_RX: &str = "rx";
 const TUIC_UDP_TX: &str = "tx";
@@ -66,13 +71,8 @@ const TUIC_UDP_WORKER_LIMIT_DROP: &str = "worker_limit_drop";
 const TUIC_UDP_SESSIONS_EVICTED: &str = "sessions_evicted";
 const TUIC_UDP_SESSION_CREATED: &str = "session_created";
 const TUIC_UDP_SESSION_REUSED: &str = "session_reused";
-const TUIC_UDP_RESOLVE_FAILED: &str = "resolve_failed";
-const TUIC_UDP_SOCKET_BIND_FAILED: &str = "socket_bind_failed";
-const TUIC_UDP_SEND_FAILED: &str = "send_failed";
 const TUIC_UDP_REPLY_SEND_FAILED: &str = "reply_send_failed";
 const TUIC_UDP_REPLY_ENCODE_FAILED: &str = "reply_encode_failed";
-const TUIC_UDP_RECV_FAILED: &str = "recv_failed";
-const TUIC_UDP_RECV_TIMEOUT: &str = "recv_timeout";
 const TUIC_UDP_READ_CLOSED: &str = "read_closed";
 
 /// TUIC v5 user credential.
@@ -318,12 +318,17 @@ async fn serve_connection(
         None
     };
 
-    if config.enable_udp {
+    let _udp_owner = if config.enable_udp {
         let udp_conn = conn.clone();
         let udp_tag = Arc::<str>::from(config.tag.clone());
         let udp_user = user.clone();
-        tokio::spawn(async move { serve_udp_datagrams(udp_conn, udp_user, udp_tag).await });
-    }
+        let udp_dispatcher = dispatcher.clone();
+        Some(udp_relay::ServiceOwner(tokio::spawn(async move {
+            udp_relay::serve(udp_conn, udp_user, udp_tag, udp_dispatcher).await
+        })))
+    } else {
+        None
+    };
 
     loop {
         let (mut send, mut recv) = conn.accept_bi().await.context("accept TUIC stream")?;
@@ -347,6 +352,7 @@ async fn serve_connection(
                 user,
                 sniffed_protocol: None,
                 vision_flow: false,
+                ..Context::default()
             };
             if let Err(e) = dispatcher.dispatch(ctx, dest, stream).await {
                 warn!("TUIC v5 dispatch error: {e}");
@@ -472,13 +478,58 @@ impl TuicClient {
 /// Outbound handler that dials destinations through a TUIC v5 client.
 pub struct TuicOutboundHandler {
     client: Arc<TuicClient>,
+    udp_pool: Option<Arc<udp_pool::Pool>>,
     tag: String,
 }
 
 impl TuicOutboundHandler {
     /// Create an outbound handler that dials destinations via TUIC v5.
     pub fn new(config: TuicClientConfig, tag: String) -> Arc<Self> {
+        Self::build(config, tag, false)
+    }
+
+    /// Opt into a UDP-only connection pool. TCP retains its existing cache;
+    /// standalone UDP sessions and the default constructor remain dedicated.
+    /// Configuration/schema integration is separate from this library opt-in.
+    pub fn new_with_udp_pool(config: TuicClientConfig, tag: String) -> Arc<Self> {
+        Self::build(config, tag, true)
+    }
+
+    /// Use the TUIC v5 QUIC stream relay mode on pooled UDP associations.
+    pub fn new_with_udp_stream_pool(
+        config: TuicClientConfig,
+        tag: String,
+        associations_per_connection: Option<std::num::NonZeroUsize>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            udp_pool: Some(Arc::new(udp_pool::Pool::new_stream(
+                config.clone(),
+                associations_per_connection,
+            ))),
+            client: Arc::new(TuicClient::new(config)),
+            tag,
+        })
+    }
+
+    /// Bound how many active UDP associations share each QUIC connection.
+    pub fn new_with_bounded_udp_pool(
+        config: TuicClientConfig,
+        tag: String,
+        associations_per_connection: std::num::NonZeroUsize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            udp_pool: Some(Arc::new(udp_pool::Pool::new_bounded(
+                config.clone(),
+                associations_per_connection,
+            ))),
+            client: Arc::new(TuicClient::new(config)),
+            tag,
+        })
+    }
+
+    fn build(config: TuicClientConfig, tag: String, pooled: bool) -> Arc<Self> {
+        Arc::new(Self {
+            udp_pool: pooled.then(|| Arc::new(udp_pool::Pool::new_native(config.clone()))),
             client: Arc::new(TuicClient::new(config)),
             tag,
         })
@@ -489,6 +540,30 @@ impl TuicOutboundHandler {
 impl OutboundHandler for TuicOutboundHandler {
     fn tag(&self) -> &str {
         &self.tag
+    }
+
+    async fn open_udp_session(
+        &self,
+        _ctx: &Context,
+        dest: &Address,
+    ) -> Result<Option<Arc<dyn UdpOutboundSession>>, ProxyError> {
+        if !self.client.config.enable_udp {
+            return Err(ProxyError::Protocol("TUIC native UDP disabled".into()));
+        }
+        encode_udp_packet(&TuicUdpPacket {
+            assoc_id: 0,
+            pkt_id: 0,
+            addr: dest.clone(),
+            data: Bytes::new(),
+        })?;
+        if let Some(pool) = &self.udp_pool {
+            return Ok(Some(pool.open(dest.clone()).await?));
+        }
+        let session = TuicUdpSession::connect(&self.client.config).await?;
+        Ok(Some(Arc::new(TuicOutboundUdpSession {
+            session,
+            destination: dest.clone(),
+        })))
     }
 
     async fn connect(&self, _ctx: &Context, dest: &Address) -> Result<BoxedStream, ProxyError> {
@@ -678,37 +753,123 @@ pub fn encode_udp_packet(packet: &TuicUdpPacket) -> Result<Bytes, ProxyError> {
     Ok(buf.freeze())
 }
 
-/// Decode a TUIC v5 UDP packet command received from a QUIC DATAGRAM frame.
-pub fn decode_udp_packet(mut raw: Bytes) -> Result<TuicUdpPacket, ProxyError> {
-    if raw.len() < 10 {
-        return Err(ProxyError::Protocol("TUIC UDP packet too short".into()));
-    }
-    let version = raw.get_u8();
-    let command = raw.get_u8();
-    if version != TUIC_VERSION || command != CMD_PACKET {
-        return Err(ProxyError::Protocol("not a TUIC packet command".into()));
-    }
-    let assoc_id = raw.get_u16();
-    let pkt_id = raw.get_u16();
-    let frag_total = raw.get_u8();
-    let frag_id = raw.get_u8();
-    let size = raw.get_u16() as usize;
-    if frag_total != 1 || frag_id != 0 {
+/// Fragment a complete TUIC packet for the current native QUIC datagram limit.
+pub fn encode_udp_fragments(
+    packet: &TuicUdpPacket,
+    limit: usize,
+) -> Result<Vec<Bytes>, ProxyError> {
+    if packet.data.len() > crate::udp_fragment::MAX_UDP_SIZE {
         return Err(ProxyError::Protocol(
-            "fragmented TUIC UDP packets are not supported yet".into(),
+            "TUIC UDP payload exceeds 65507 bytes".into(),
         ));
     }
-    let addr = decode_address_from_buf(&mut raw, false)?;
-    if raw.len() < size {
-        return Err(ProxyError::Protocol("TUIC UDP payload truncated".into()));
+    let header = encode_udp_packet(&TuicUdpPacket {
+        data: Bytes::new(),
+        ..packet.clone()
+    })?
+    .len();
+    let capacity = limit
+        .checked_sub(header)
+        .filter(|size| *size > 0)
+        .ok_or_else(|| {
+            ProxyError::Protocol("TUIC datagram limit cannot fit address and payload".into())
+        })?;
+    let total = packet.data.len().div_ceil(capacity).max(1);
+    let total = u8::try_from(total)
+        .map_err(|_| ProxyError::Protocol("TUIC requires more than 255 fragments".into()))?;
+    let mut fragments = Vec::with_capacity(usize::from(total));
+    for index in 0..total {
+        let start = usize::from(index) * capacity;
+        let data = packet
+            .data
+            .slice(start..(start + capacity).min(packet.data.len()));
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(&[TUIC_VERSION, CMD_PACKET]);
+        buf.put_u16(packet.assoc_id);
+        buf.put_u16(packet.pkt_id);
+        buf.put_u8(total);
+        buf.put_u8(index);
+        buf.put_u16(data.len() as u16);
+        encode_address(&mut buf, if index == 0 { Some(&packet.addr) } else { None })?;
+        buf.extend_from_slice(&data);
+        fragments.push(buf.freeze());
     }
-    let data = raw.copy_to_bytes(size);
-    Ok(TuicUdpPacket {
+    Ok(fragments)
+}
+
+struct UdpFragment {
+    assoc_id: u16,
+    packet_id: u16,
+    total: u8,
+    index: u8,
+    address: Option<Address>,
+    data: Bytes,
+}
+fn decode_udp_fragment(mut raw: Bytes) -> Result<UdpFragment, ProxyError> {
+    if raw.len() < 11 || raw[0] != TUIC_VERSION || raw[1] != CMD_PACKET {
+        return Err(ProxyError::Protocol("invalid TUIC packet header".into()));
+    }
+    raw.advance(2);
+    let assoc_id = raw.get_u16();
+    let packet_id = raw.get_u16();
+    let total = raw.get_u8();
+    let index = raw.get_u8();
+    let size = usize::from(raw.get_u16());
+    if total == 0 || index >= total {
+        return Err(ProxyError::Protocol(
+            "invalid TUIC fragment index/count".into(),
+        ));
+    }
+    let address = if index == 0 {
+        Some(decode_address_from_buf(&mut raw, false)?)
+    } else {
+        if raw.get_u8() != ADDR_NONE {
+            return Err(ProxyError::Protocol(
+                "TUIC continuation fragment must omit address".into(),
+            ));
+        }
+        None
+    };
+    if raw.len() != size {
+        return Err(ProxyError::Protocol(
+            "TUIC fragment payload size mismatch".into(),
+        ));
+    }
+    Ok(UdpFragment {
         assoc_id,
-        pkt_id,
-        addr,
-        data,
+        packet_id,
+        total,
+        index,
+        address,
+        data: raw,
     })
+}
+fn reassemble_udp_fragment(
+    assembler: &mut crate::udp_fragment::Reassembler<Address>,
+    raw: Bytes,
+) -> Result<Option<TuicUdpPacket>, ProxyError> {
+    let fragment = decode_udp_fragment(raw)?;
+    Ok(assembler
+        .push(
+            (u32::from(fragment.assoc_id), fragment.packet_id),
+            fragment.total,
+            fragment.index,
+            fragment.address,
+            fragment.data,
+            Instant::now(),
+        )?
+        .map(|(addr, data)| TuicUdpPacket {
+            assoc_id: fragment.assoc_id,
+            pkt_id: fragment.packet_id,
+            addr,
+            data,
+        }))
+}
+
+/// Convenience decoder for a complete unfragmented TUIC UDP packet.
+pub fn decode_udp_packet(raw: Bytes) -> Result<TuicUdpPacket, ProxyError> {
+    reassemble_udp_fragment(&mut crate::udp_fragment::Reassembler::default(), raw)?
+        .ok_or_else(|| ProxyError::Protocol("TUIC packet requires reassembly".into()))
 }
 
 fn decode_address_from_buf(raw: &mut Bytes, allow_none: bool) -> Result<Address, ProxyError> {
@@ -755,13 +916,6 @@ fn decode_address_from_buf(raw: &mut Bytes, allow_none: bool) -> Result<Address,
     }
 }
 
-struct UdpSession {
-    socket: Arc<UdpSocket>,
-    last_used: Instant,
-}
-
-type UdpSessionKey = (u16, bool);
-
 fn record_tuic_udp_event(event: &'static str) {
     metrics::counter!("blackwire_tuic_udp_events_total", "event" => event).increment(1);
 }
@@ -770,201 +924,22 @@ fn record_tuic_udp_sessions(active: usize) {
     metrics::gauge!("blackwire_tuic_udp_sessions_active").set(active as f64);
 }
 
-fn cleanup_stale_udp_sessions(
-    sessions: &DashMap<UdpSessionKey, UdpSession>,
-    now: Instant,
-) -> usize {
-    let before = sessions.len();
-    let cutoff = now - UDP_SESSION_IDLE;
-    sessions.retain(|_, session| session.last_used > cutoff);
-    before.saturating_sub(sessions.len())
+struct TuicOutboundUdpSession {
+    session: TuicUdpSession,
+    destination: Address,
 }
-
-async fn serve_udp_datagrams(conn: Connection, user: Option<Arc<str>>, inbound_tag: Arc<str>) {
-    let sessions: Arc<DashMap<UdpSessionKey, UdpSession>> = Arc::new(DashMap::new());
-    let workers = Arc::new(Semaphore::new(MAX_UDP_WORKERS_PER_CONN));
-    loop {
-        let raw = match conn.read_datagram().await {
-            Ok(raw) => {
-                record_tuic_udp_event(TUIC_UDP_RX);
-                raw
-            }
-            Err(_) => {
-                record_tuic_udp_event(TUIC_UDP_READ_CLOSED);
-                break;
-            }
-        };
-        let packet = match decode_udp_packet(raw) {
-            Ok(packet) => packet,
-            Err(e) => {
-                record_tuic_udp_event(TUIC_UDP_DECODE_FAILED);
-                debug!("TUIC UDP decode failed: {e}");
-                continue;
-            }
-        };
-        if sessions.len() > MAX_UDP_SESSIONS_PER_CONN {
-            let removed = cleanup_stale_udp_sessions(&sessions, Instant::now());
-            if removed > 0 {
-                metrics::counter!("blackwire_tuic_udp_events_total", "event" => TUIC_UDP_SESSIONS_EVICTED)
-                    .increment(removed as u64);
-                record_tuic_udp_sessions(sessions.len());
-            }
-        }
-        let Ok(permit) = Arc::clone(&workers).try_acquire_owned() else {
-            record_tuic_udp_event(TUIC_UDP_WORKER_LIMIT_DROP);
-            warn!("TUIC UDP worker limit reached; dropping datagram");
-            continue;
-        };
-        let conn = conn.clone();
-        let sessions = Arc::clone(&sessions);
-        let inbound_tag = Arc::clone(&inbound_tag);
-        let user = user.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            handle_udp_packet(conn, sessions, packet, inbound_tag, user).await;
-        });
+#[async_trait::async_trait]
+impl UdpOutboundSession for TuicOutboundUdpSession {
+    async fn send(&self, payload: Bytes) -> Result<(), ProxyError> {
+        self.session.send(self.destination.clone(), &payload).await
     }
-}
-
-async fn handle_udp_packet(
-    conn: Connection,
-    sessions: Arc<DashMap<UdpSessionKey, UdpSession>>,
-    packet: TuicUdpPacket,
-    inbound_tag: Arc<str>,
-    user: Option<Arc<str>>,
-) {
-    let dest = match resolve_address(&packet.addr).await {
-        Ok(dest) => dest,
-        Err(e) => {
-            record_tuic_udp_event(TUIC_UDP_RESOLVE_FAILED);
-            warn!("TUIC UDP destination resolve failed: {e}");
-            return;
-        }
-    };
-    let session_key = (packet.assoc_id, dest.is_ipv6());
-    let socket = if let Some(mut session) = sessions.get_mut(&session_key) {
-        session.last_used = Instant::now();
-        record_tuic_udp_event(TUIC_UDP_SESSION_REUSED);
-        Arc::clone(&session.socket)
-    } else {
-        let bind_addr = if dest.is_ipv6() {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
-        };
-        match UdpSocket::bind(bind_addr).await {
-            Ok(socket) => {
-                let socket = Arc::new(socket);
-                record_tuic_udp_event(TUIC_UDP_SESSION_CREATED);
-                sessions.insert(
-                    session_key,
-                    UdpSession {
-                        socket: Arc::clone(&socket),
-                        last_used: Instant::now(),
-                    },
-                );
-                record_tuic_udp_sessions(sessions.len());
-                socket
-            }
-            Err(e) => {
-                record_tuic_udp_event(TUIC_UDP_SOCKET_BIND_FAILED);
-                warn!("TUIC UDP socket bind failed: {e}");
-                return;
-            }
-        }
-    };
-    wait_for_user_write_budget(
-        user.as_deref(),
-        UserBandwidthDirection::Upload,
-        packet.data.len(),
-    )
-    .await;
-    if let Err(e) = socket.send_to(&packet.data, dest).await {
-        record_tuic_udp_event(TUIC_UDP_SEND_FAILED);
-        warn!("TUIC UDP send failed: {e}");
-        return;
+    async fn recv(&self) -> Result<UdpOutboundResponse, ProxyError> {
+        let packet = self.session.recv().await?;
+        Ok(UdpOutboundResponse {
+            source: packet.addr,
+            data: packet.data,
+        })
     }
-    record_tuic_udp_event(TUIC_UDP_TX);
-    runtime_stats::record_relay_traffic(
-        inbound_tag.as_ref(),
-        user.as_deref(),
-        packet.data.len() as u64,
-        0,
-    );
-    let mut buf = vec![0u8; MAX_PACKET_SIZE];
-    match timeout(UDP_REPLY_TIMEOUT, socket.recv_from(&mut buf)).await {
-        Ok(Ok((n, src))) => {
-            record_tuic_udp_event(TUIC_UDP_REPLY_RX);
-            let reply = TuicUdpPacket {
-                assoc_id: packet.assoc_id,
-                pkt_id: packet.pkt_id,
-                addr: Address::from(src),
-                data: Bytes::copy_from_slice(&buf[..n]),
-            };
-            match encode_udp_packet(&reply) {
-                Ok(raw) => {
-                    wait_for_user_write_budget(
-                        user.as_deref(),
-                        UserBandwidthDirection::Download,
-                        n,
-                    )
-                    .await;
-                    if let Err(e) = conn.send_datagram(raw) {
-                        record_tuic_udp_event(TUIC_UDP_REPLY_SEND_FAILED);
-                        warn!("TUIC UDP reply send_datagram failed: {e}");
-                    } else {
-                        runtime_stats::record_relay_traffic(
-                            inbound_tag.as_ref(),
-                            user.as_deref(),
-                            0,
-                            n as u64,
-                        );
-                    }
-                }
-                Err(e) => {
-                    record_tuic_udp_event(TUIC_UDP_REPLY_ENCODE_FAILED);
-                    warn!("TUIC UDP reply encode failed: {e}");
-                }
-            }
-        }
-        Ok(Err(e)) => {
-            record_tuic_udp_event(TUIC_UDP_RECV_FAILED);
-            warn!("TUIC UDP recv failed: {e}");
-        }
-        Err(_) => {
-            record_tuic_udp_event(TUIC_UDP_RECV_TIMEOUT);
-            debug!("TUIC UDP recv timed out");
-        }
-    }
-}
-
-async fn resolve_address(addr: &Address) -> Result<SocketAddr, ProxyError> {
-    match addr {
-        Address::Ipv4(ip, port) => Ok(SocketAddr::new(IpAddr::V4(*ip), *port)),
-        Address::Ipv6(ip, port) => Ok(SocketAddr::new(IpAddr::V6(*ip), *port)),
-        Address::Domain(host, port) => {
-            let addrs = tokio::net::lookup_host((host.as_str(), *port))
-                .await
-                .map_err(|e| ProxyError::Transport(e.to_string()))?;
-            prefer_ipv4(addrs).ok_or_else(|| ProxyError::DnsResolutionFailed(host.clone()))
-        }
-    }
-}
-
-fn prefer_ipv4<I>(addrs: I) -> Option<SocketAddr>
-where
-    I: IntoIterator<Item = SocketAddr>,
-{
-    let mut first = None;
-    for addr in addrs {
-        if first.is_none() {
-            first = Some(addr);
-        }
-        if addr.is_ipv4() {
-            return Some(addr);
-        }
-    }
-    first
 }
 
 /// A client-side TUIC v5 native UDP session.
@@ -973,6 +948,13 @@ pub struct TuicUdpSession {
     _endpoint: Endpoint,
     assoc_id: u16,
     next_packet_id: AtomicU16,
+    reassembly: Mutex<crate::udp_fragment::Reassembler<Address>>,
+}
+
+impl Drop for TuicUdpSession {
+    fn drop(&mut self) {
+        self.conn.close(0u32.into(), b"UDP flow closed");
+    }
 }
 
 impl TuicUdpSession {
@@ -995,6 +977,7 @@ impl TuicUdpSession {
             _endpoint: endpoint,
             assoc_id: rand::random(),
             next_packet_id: AtomicU16::new(1),
+            reassembly: Mutex::new(crate::udp_fragment::Reassembler::default()),
         })
     }
 
@@ -1011,23 +994,39 @@ impl TuicUdpSession {
             addr: dest,
             data: Bytes::copy_from_slice(data),
         };
-        let raw = encode_udp_packet(&packet)?;
-        self.conn
-            .send_datagram(raw)
-            .map_err(|e| ProxyError::Transport(format!("TUIC send_datagram: {e}")))
+        let limit = self
+            .conn
+            .max_datagram_size()
+            .ok_or_else(|| ProxyError::Protocol("peer does not support QUIC datagrams".into()))?;
+        let fragments =
+            encode_udp_fragments(&packet, limit.min(crate::quic::STABLE_UDP_DATAGRAM_LIMIT))?;
+        timeout(OPEN_STREAM_TIMEOUT, async {
+            for raw in fragments {
+                self.conn.send_datagram_wait(raw).await.map_err(|error| {
+                    ProxyError::Transport(format!("TUIC send_datagram: {error}"))
+                })?;
+            }
+            Ok::<_, ProxyError>(())
+        })
+        .await
+        .map_err(|_| ProxyError::Timeout)?
     }
 
     /// Receive the next UDP datagram for this TUIC association.
     pub async fn recv(&self) -> Result<TuicUdpPacket, ProxyError> {
+        let mut reassembly = self.reassembly.lock().await;
         loop {
-            let raw = self
-                .conn
-                .read_datagram()
-                .await
-                .map_err(|e| ProxyError::Transport(format!("TUIC read_datagram: {e}")))?;
-            let packet = decode_udp_packet(raw)?;
-            if packet.assoc_id == self.assoc_id {
-                return Ok(packet);
+            let raw =
+                self.conn.read_datagram().await.map_err(|error| {
+                    ProxyError::Transport(format!("TUIC read_datagram: {error}"))
+                })?;
+            // Filter associations before allocating fragment state.
+            if raw.len() < 4 || u16::from_be_bytes([raw[2], raw[3]]) != self.assoc_id {
+                continue;
+            }
+            match reassemble_udp_fragment(&mut reassembly, raw) {
+                Ok(Some(packet)) => return Ok(packet),
+                Ok(None) | Err(_) => continue,
             }
         }
     }
@@ -1068,38 +1067,75 @@ mod tests {
     }
 
     #[test]
-    fn udp_domain_resolution_prefers_ipv4_when_available() {
-        let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 53);
-        let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53);
-
-        assert_eq!(prefer_ipv4([v6, v4]), Some(v4));
-        assert_eq!(prefer_ipv4([v6]), Some(v6));
-    }
-
-    #[tokio::test]
-    async fn udp_cleanup_removes_only_idle_sessions() {
-        let sessions = DashMap::new();
-        let now = Instant::now();
-        let fresh_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let stale_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-
-        sessions.insert(
-            (1, false),
-            UdpSession {
-                socket: fresh_socket,
-                last_used: now,
+    fn fragments_use_address_only_in_zero_and_reassemble_reverse_order() {
+        for addr in [
+            Address::Ipv4(Ipv4Addr::LOCALHOST, 53),
+            Address::Ipv6(Ipv6Addr::LOCALHOST, 53),
+            Address::Domain("fragment.test".into(), 53),
+        ] {
+            for size in [0, 1, 4096, crate::udp_fragment::MAX_UDP_SIZE] {
+                let packet = TuicUdpPacket {
+                    assoc_id: 7,
+                    pkt_id: 9,
+                    addr: addr.clone(),
+                    data: Bytes::from(vec![0xab; size]),
+                };
+                let fragments = encode_udp_fragments(&packet, 1200).unwrap();
+                for (index, wire) in fragments.iter().enumerate() {
+                    assert!(wire.len() <= 1200);
+                    assert_eq!(&wire[..2], &[5, 2]);
+                    assert_eq!(usize::from(wire[6]), fragments.len());
+                    assert_eq!(usize::from(wire[7]), index);
+                    if index > 0 {
+                        assert_eq!(wire[10], ADDR_NONE);
+                    }
+                }
+                let mut buffer = crate::udp_fragment::Reassembler::default();
+                let mut result = None;
+                for wire in fragments.into_iter().rev() {
+                    result = reassemble_udp_fragment(&mut buffer, wire)
+                        .unwrap()
+                        .or(result);
+                }
+                let result = result.unwrap();
+                assert_eq!(result.addr, addr);
+                assert_eq!(result.data, packet.data);
+                assert_eq!(result.assoc_id, packet.assoc_id);
+                assert_eq!(result.pkt_id, packet.pkt_id);
+            }
+        }
+        let packet = TuicUdpPacket {
+            assoc_id: 1,
+            pkt_id: 1,
+            addr: Address::Ipv4(Ipv4Addr::LOCALHOST, 53),
+            data: Bytes::from(vec![0; 65508]),
+        };
+        assert!(encode_udp_fragments(&packet, 1200).is_err());
+        let bounded = TuicUdpPacket {
+            data: Bytes::from(vec![0; 256]),
+            ..packet.clone()
+        };
+        let header = encode_udp_packet(&TuicUdpPacket {
+            data: Bytes::new(),
+            ..bounded.clone()
+        })
+        .unwrap()
+        .len();
+        assert!(encode_udp_fragments(&bounded, header + 1).is_err());
+        assert!(encode_udp_fragments(
+            &TuicUdpPacket {
+                data: Bytes::new(),
+                ..packet
             },
-        );
-        sessions.insert(
-            (2, false),
-            UdpSession {
-                socket: stale_socket,
-                last_used: now - UDP_SESSION_IDLE - Duration::from_millis(1),
-            },
-        );
-
-        assert_eq!(cleanup_stale_udp_sessions(&sessions, now), 1);
-        assert!(sessions.contains_key(&(1, false)));
-        assert!(!sessions.contains_key(&(2, false)));
+            1
+        )
+        .is_err());
+        let mut invalid = vec![5, 2, 0, 1, 0, 1, 2, 1, 0, 0, 1]; // continuation incorrectly carries IPv4 address
+        invalid.extend_from_slice(&[127, 0, 0, 1, 0, 53]);
+        assert!(decode_udp_fragment(Bytes::from(invalid)).is_err());
+        assert!(decode_udp_fragment(Bytes::from_static(&[
+            5, 2, 0, 1, 0, 1, 1, 0, 0, 1, 1, 127, 0, 0, 1, 0, 53
+        ]))
+        .is_err());
     }
 }

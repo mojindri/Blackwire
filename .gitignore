@@ -17,6 +17,14 @@
 # Environment files — may contain secrets, never commit.
 .env
 .env.local
+root.env*
+__pycache__/
+*.pyc
+
+# Raw local benchmark captures and temporary certificate fixtures.
+docs/benchmarks/**/*.jsonl
+docs/benchmarks/**/*.log
+docs/benchmarks/**/*.pem
 
 # GeoIP/GeoSite data files — downloaded separately, not stored in git.
 # Run `make update-geoip` to download them.

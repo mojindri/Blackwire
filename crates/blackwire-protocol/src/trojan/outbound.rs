@@ -19,12 +19,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
 use tracing::debug;
 
 use blackwire_app::context::Context;
-use blackwire_app::features::{OutboundConnectResult, OutboundHandler};
-use blackwire_common::{Address, BoxedStream, ProxyError};
+use blackwire_app::features::{OutboundConnectResult, OutboundHandler, UdpOutboundSession};
+use blackwire_common::{tcp_connect, Address, BoxedStream, ProxyError};
 
 use super::codec::{compute_token, encode_request, CMD_CONNECT, CMD_UDP_ASSOCIATE};
 
@@ -76,10 +75,22 @@ impl OutboundHandler for TrojanOutbound {
             "Trojan outbound connecting"
         );
 
-        let stream = TcpStream::connect(self.server).await?;
-        stream.set_nodelay(true)?;
+        let stream = tcp_connect(self.server).await?;
 
         connect_trojan_on_stream(Box::new(stream), &self.token, dest).await
+    }
+
+    async fn open_udp_session(
+        &self,
+        _ctx: &Context,
+        dest: &Address,
+    ) -> Result<Option<Arc<dyn UdpOutboundSession>>, ProxyError> {
+        // Reject unencodable targets before dialing the remote server.
+        super::codec::encode_udp_datagram(dest, &[])?;
+        let stream = tcp_connect(self.server).await?;
+        super::udp_session::open_trojan_udp_session(Box::new(stream), &self.token, dest)
+            .await
+            .map(Some)
     }
 
     async fn connect_with_early_payload(
@@ -94,8 +105,7 @@ impl OutboundHandler for TrojanOutbound {
             "Trojan outbound connecting with early payload"
         );
 
-        let stream = TcpStream::connect(self.server).await?;
-        stream.set_nodelay(true)?;
+        let stream = tcp_connect(self.server).await?;
         connect_trojan_on_stream_with_early_payload(
             Box::new(stream),
             &self.token,
@@ -165,6 +175,54 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use crate::trojan::codec as trojan_codec;
+
+    #[tokio::test]
+    async fn plain_outbound_preserves_header_payload_and_response() {
+        for early in [false, true] {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let dest = Address::Domain("example.com".into(), 443);
+                let token = trojan_codec::compute_token("test-password");
+                let outbound = TrojanOutbound::new(
+                    "test",
+                    TrojanOutboundConfig {
+                        server: listener.local_addr().unwrap(),
+                        password: "test-password".into(),
+                    },
+                );
+                let expected_dest = dest.clone();
+                let server = tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let req = trojan_codec::decode_request(&mut stream).await.unwrap();
+                    assert_eq!(req.token, token.as_bytes());
+                    assert_eq!(req.dest, expected_dest);
+                    let mut payload = [0; 4];
+                    stream.read_exact(&mut payload).await.unwrap();
+                    assert_eq!(&payload, b"ping");
+                    stream.write_all(b"reply").await.unwrap();
+                });
+                let ctx = Context::default();
+                let mut stream = if early {
+                    let result = outbound
+                        .connect_with_early_payload(&ctx, &dest, Some(b"ping"))
+                        .await
+                        .unwrap();
+                    assert!(result.wrote_early_payload);
+                    result.stream
+                } else {
+                    let mut stream = outbound.connect(&ctx, &dest).await.unwrap();
+                    stream.write_all(b"ping").await.unwrap();
+                    stream
+                };
+                let mut reply = [0; 5];
+                stream.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply, b"reply");
+                server.await.unwrap();
+            })
+            .await
+            .expect("Trojan handler roundtrip should complete");
+        }
+    }
 
     /// Client writes the Trojan header; server decodes it correctly.
     #[tokio::test]

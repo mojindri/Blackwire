@@ -113,6 +113,9 @@ pub struct InnerFlowPacket {
     pub followups: Vec<Bytes>,
     /// Instant at which this packet was placed into the scheduler queue.
     pub enqueued_at: Instant,
+    /// Optional origin lifetime. A datagram sender may discard a queued packet
+    /// when its inbound session retires; packets without a token are unchanged.
+    pub cancellation: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl InnerFlowPacket {
@@ -124,6 +127,7 @@ impl InnerFlowPacket {
             payload,
             followups: Vec::new(),
             enqueued_at: Instant::now(),
+            cancellation: None,
         }
     }
 }

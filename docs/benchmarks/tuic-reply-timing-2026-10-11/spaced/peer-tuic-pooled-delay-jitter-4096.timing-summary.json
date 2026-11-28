@@ -1,0 +1,55 @@
+{
+  "start_to_peer_delivery_ms": {
+    "count": 128,
+    "p50": 390.759,
+    "p95": 826.791,
+    "max": 1067.897
+  },
+  "peer_delivery_to_reply_created_ms": {
+    "count": 128,
+    "p50": 0.303,
+    "p95": 1.778,
+    "max": 6.29
+  },
+  "start_to_reply_created_ms": {
+    "count": 128,
+    "p50": 391.042,
+    "p95": 827.057,
+    "max": 1068.148
+  },
+  "reply_created_to_accepted_ms": {
+    "count": 128,
+    "p50": 0.307,
+    "p95": 0.731,
+    "max": 0.937
+  },
+  "reply_created_to_packed_ms": {
+    "count": 128,
+    "p50": 174.211,
+    "p95": 332.811,
+    "max": 389.847
+  },
+  "packed_to_client_read_ms": {
+    "count": 128,
+    "p50": 31.35,
+    "p95": 37.572,
+    "max": 49.974
+  },
+  "start_to_client_read_ms": {
+    "count": 128,
+    "p50": 597.91,
+    "p95": 1138.824,
+    "max": 1230.653
+  },
+  "frame_queue_to_packed_ms": {
+    "count": 545,
+    "p50": 150.605,
+    "p95": 296.46,
+    "max": 389.624
+  },
+  "frames_queued_without_packing": 0,
+  "requests": 128,
+  "client_reads_observed": 128,
+  "reply_created_observed": 128,
+  "timeout_reply_packed_after_deadline": 14
+}

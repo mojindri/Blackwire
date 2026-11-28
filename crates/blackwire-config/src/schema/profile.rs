@@ -1166,6 +1166,7 @@ mod tests {
                 enabled: true,
                 pool: "198.18.0.0/15".into(),
             }),
+            ..Default::default()
         });
         let violations = validate_fast_profile(&cfg);
         assert!(violations

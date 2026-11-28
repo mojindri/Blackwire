@@ -1,0 +1,102 @@
+{
+  "checks": [
+    "eight full-size initial TUIC routes"
+  ],
+  "phases": [
+    {
+      "name": "replacement",
+      "start_ns": 1791755608566044000,
+      "end_ns": 1791755609775312000,
+      "peer_receipt_ns": 1791755608955800000,
+      "activation_observed_ns": 1791755609202197000,
+      "state": {
+        "desired": 34,
+        "active": 34,
+        "status": "active",
+        "error": ""
+      },
+      "held_reply_bytes": 4096,
+      "old_peer_source": [
+        "127.0.0.1",
+        54180
+      ],
+      "new_peer_source": [
+        "127.0.0.1",
+        61156
+      ],
+      "drops": 5
+    },
+    {
+      "name": "bind-failure",
+      "start_ns": 1791755609775320000,
+      "end_ns": 1791755610732372000,
+      "peer_receipt_ns": 1791755609974446000,
+      "activation_observed_ns": 1791755610377158000,
+      "state": {
+        "desired": 35,
+        "active": 34,
+        "status": "failed",
+        "error": "binding inbound listener 'vless'"
+      },
+      "held_reply_bytes": 4096,
+      "old_peer_source": [
+        "127.0.0.1",
+        54180
+      ],
+      "new_peer_source": [
+        "127.0.0.1",
+        62664
+      ],
+      "drops": 4
+    },
+    {
+      "name": "service-failure",
+      "start_ns": 1791755610732383000,
+      "end_ns": 1791755611692606000,
+      "peer_receipt_ns": 1791755611043350000,
+      "activation_observed_ns": 1791755611426858000,
+      "state": {
+        "desired": 36,
+        "active": 34,
+        "status": "failed",
+        "error": "invalid metrics addr 'invalid-metrics-address': invalid socket address syntax"
+      },
+      "held_reply_bytes": 4096,
+      "old_peer_source": [
+        "127.0.0.1",
+        54180
+      ],
+      "new_peer_source": [
+        "127.0.0.1",
+        55448
+      ],
+      "drops": 4
+    }
+  ],
+  "traffic": {
+    "sent": 156,
+    "received": 130,
+    "missed": 21
+  },
+  "fresh_timeouts": [],
+  "fixture": "real CLI + disposable MySQL + unmodified peer",
+  "success": false,
+  "error": "TimeoutError()",
+  "relay": {
+    "up_packets": 826,
+    "down_packets": 1047,
+    "up_dropped": 15,
+    "down_dropped": 19,
+    "queue_dropped": 0,
+    "socket_errors": 0,
+    "admission_dropped": 0,
+    "up_reordered": 243,
+    "down_reordered": 307,
+    "trace_dropped": 0,
+    "upstream_sockets": 3
+  },
+  "binaries": {
+    "/path/to/user/Blackwire/target/debug/blackwire": "2e3387ac9ea2fc8bddc507c19330e0eeb9b0c9b479ecc33b1e3113904dda8dec",
+    "/opt/homebrew/Cellar/sing-box/1.13.13/bin/sing-box": "c7c0317f33cf30a253b3efbe206cd9094d35f40242ae029999c3855e49a46bd9"
+  }
+}

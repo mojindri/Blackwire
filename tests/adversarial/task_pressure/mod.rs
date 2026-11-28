@@ -33,10 +33,17 @@ async fn spawned_tasks_per_connection_stays_bounded() {
     tokio::time::sleep(Duration::from_millis(80)).await;
     let baseline = leak_check::steady_state_baseline().await;
 
-    let mut joins = Vec::new();
+    // Fill the active connection set without making the OS listen backlog
+    // the test's bottleneck. All 300 connections remain open together.
+    let mut connections = Vec::with_capacity(300);
     for _ in 0..300usize {
+        connections.push(harness::socks5_connect(socks_port, "127.0.0.1", echo_port).await);
+    }
+    let peak = leak_check::LeakSnapshot::capture();
+
+    let mut joins = Vec::with_capacity(connections.len());
+    for mut s in connections {
         joins.push(tokio::spawn(async move {
-            let mut s = harness::socks5_connect(socks_port, "127.0.0.1", echo_port).await;
             s.write_all(b"p").await.expect("write");
             let mut out = [0u8; 1];
             s.read_exact(&mut out).await.expect("read");
@@ -46,7 +53,6 @@ async fn spawned_tasks_per_connection_stays_bounded() {
         j.await.expect("join");
     }
 
-    let peak = leak_check::LeakSnapshot::capture();
     assert!(
         peak.task_count <= baseline.task_count + 2500,
         "unexpected task explosion: baseline={}, peak={}",

@@ -23,13 +23,41 @@ fn reject_generic_quic_transport(
     stream: &StreamSettingsConfig,
 ) -> Result<(), ValidationError> {
     if stream.network == NetworkType::Quic
-        && !matches!(protocol, Protocol::Hysteria2 | Protocol::Tuic)
+        && super::protocol_capabilities(protocol).transport
+            != super::TransportRequirement::NativeQuic
     {
         let mut error = ValidationError::new("unsupported_transport");
         error.message = Some(
             "generic V2Ray QUIC transport was removed; use Hysteria2/TUIC or a supported stream transport"
                 .into(),
         );
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn validate_socket_scope(
+    protocol: &Protocol,
+    stream: &StreamSettingsConfig,
+    inbound: bool,
+) -> Result<(), ValidationError> {
+    let reason = stream.validate_socket_scope(protocol, inbound).err();
+    if let Some(reason) = reason {
+        let mut error = ValidationError::new("unsupported_socket_policy");
+        error.message = Some(reason.into());
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn validate_tls_profile(
+    protocol: &Protocol,
+    stream: &StreamSettingsConfig,
+    inbound: bool,
+) -> Result<(), ValidationError> {
+    if let Err(reason) = stream.validate_browser_tls_scope(protocol, inbound) {
+        let mut error = ValidationError::new("unsupported_tls_profile");
+        error.message = Some(reason.into());
         return Err(error);
     }
     Ok(())
@@ -75,9 +103,30 @@ pub struct InboundConfig {
 impl Validate for InboundConfig {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let mut errors = ValidationErrors::new();
+        if let Err(reason) = super::validate_endpoint_capabilities(
+            &self.protocol,
+            &self.settings,
+            self.stream_settings.as_ref(),
+            true,
+        ) {
+            let mut error = ValidationError::new("unsupported_combination");
+            error.message = Some(reason.into());
+            errors.add("capabilities", error);
+        }
 
         if let Err(error) = reject_shadowtls_protocol(&self.protocol) {
             errors.add("protocol", error);
+        }
+
+        if self.settings.udp_pool_enabled.is_some() {
+            let mut error = ValidationError::new("unsupported_setting");
+            error.message = Some("udpPoolEnabled is an outbound-only setting".into());
+            errors.add("settings.udpPoolEnabled", error);
+        }
+        if self.settings.tuic_udp_stream_relay.is_some() {
+            let mut error = ValidationError::new("unsupported_setting");
+            error.message = Some("tuicUdpStreamRelay is an outbound-only setting".into());
+            errors.add("settings.tuicUdpStreamRelay", error);
         }
 
         if self.port == 0 {
@@ -87,6 +136,12 @@ impl Validate for InboundConfig {
         }
 
         if let Some(stream) = &self.stream_settings {
+            if let Err(error) = validate_socket_scope(&self.protocol, stream, true) {
+                errors.add("streamSettings.sockopt", error);
+            }
+            if let Err(error) = validate_tls_profile(&self.protocol, stream, true) {
+                errors.add("streamSettings.tlsSettings.fingerprint", error);
+            }
             if let Err(error) = reject_generic_quic_transport(&self.protocol, stream) {
                 errors.add("streamSettings.network", error);
             }
@@ -126,6 +181,7 @@ impl Validate for InboundConfig {
 
 /// An outbound handler: a protocol used to forward traffic to the destination.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "OutboundWire")]
 pub struct OutboundConfig {
     /// Unique name referenced by routing rules.
     pub tag: String,
@@ -147,9 +203,50 @@ pub struct OutboundConfig {
     pub stream_settings: Option<StreamSettingsConfig>,
 }
 
+#[derive(Deserialize)]
+struct OutboundWire {
+    tag: String,
+    protocol: Protocol,
+    #[serde(default)]
+    settings: EndpointSettings,
+    #[serde(default, rename = "streamSettings", alias = "stream_settings")]
+    stream_settings: Option<StreamSettingsConfig>,
+    #[serde(default)]
+    mux: Option<DisabledMux>,
+}
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct DisabledMux {
+    enabled: bool,
+}
+impl TryFrom<OutboundWire> for OutboundConfig {
+    type Error = String;
+    fn try_from(wire: OutboundWire) -> Result<Self, Self::Error> {
+        if wire.mux.is_some_and(|mux| mux.enabled) {
+            return Err("generic outbound mux is unsupported, including Vision/mux; native Vision XUDP uses its dedicated session path".into());
+        }
+        Ok(Self {
+            tag: wire.tag,
+            protocol: wire.protocol,
+            settings: wire.settings,
+            stream_settings: wire.stream_settings,
+        })
+    }
+}
+
 impl Validate for OutboundConfig {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let mut errors = ValidationErrors::new();
+        if let Err(reason) = super::validate_endpoint_capabilities(
+            &self.protocol,
+            &self.settings,
+            self.stream_settings.as_ref(),
+            false,
+        ) {
+            let mut error = ValidationError::new("unsupported_combination");
+            error.message = Some(reason.into());
+            errors.add("capabilities", error);
+        }
 
         if self.protocol == Protocol::ShadowTls {
             let mut error = ValidationError::new("unsupported_protocol");
@@ -161,6 +258,19 @@ impl Validate for OutboundConfig {
             errors.add("protocol", error);
         }
 
+        if self.settings.udp_pool_enabled.is_some()
+            && !matches!(self.protocol, Protocol::Hysteria2 | Protocol::Tuic)
+        {
+            let mut error = ValidationError::new("unsupported_setting");
+            error.message = Some("udpPoolEnabled requires a TUIC or Hysteria2 outbound".into());
+            errors.add("settings.udpPoolEnabled", error);
+        }
+        if self.settings.tuic_udp_stream_relay.is_some() && self.protocol != Protocol::Tuic {
+            let mut error = ValidationError::new("unsupported_setting");
+            error.message = Some("tuicUdpStreamRelay requires a TUIC outbound".into());
+            errors.add("settings.tuicUdpStreamRelay", error);
+        }
+
         if self.settings.port == Some(0) {
             let mut error = ValidationError::new("range");
             error.message = Some("outbound settings.port must be between 1 and 65535".into());
@@ -168,6 +278,12 @@ impl Validate for OutboundConfig {
         }
 
         if let Some(stream) = &self.stream_settings {
+            if let Err(error) = validate_socket_scope(&self.protocol, stream, false) {
+                errors.add("streamSettings.sockopt", error);
+            }
+            if let Err(error) = validate_tls_profile(&self.protocol, stream, false) {
+                errors.add("streamSettings.tlsSettings.fingerprint", error);
+            }
             if let Err(error) = reject_generic_quic_transport(&self.protocol, stream) {
                 errors.add("streamSettings.network", error);
             }
@@ -226,6 +342,13 @@ pub struct EndpointSettings {
     pub skip_cert_verify: bool,
     /// Number of transport endpoint shards.
     pub endpoint_shards: Option<usize>,
+    /// Opt into shared native UDP connections for TUIC/Hysteria2 outbounds.
+    /// Omitted file settings use dedicated connections; omitted stored edits preserve policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_pool_enabled: Option<bool>,
+    /// Use reliable QUIC streams for UDP on a bounded pool of TUIC connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuic_udp_stream_relay: Option<bool>,
     /// Authentication timeout in milliseconds.
     pub auth_timeout_ms: Option<u64>,
     /// Upload bandwidth policy in megabits per second.
@@ -411,4 +534,59 @@ pub struct InboundLimitsConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub max_idle_seconds: Option<u64>,
+}
+
+#[cfg(test)]
+mod udp_pool_tests {
+    use super::*;
+    #[test]
+    fn udp_pool_policy_defaults_roundtrips_and_rejects_wrong_scopes() {
+        let omitted: EndpointSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.udp_pool_enabled, None);
+        assert!(serde_json::to_value(&omitted)
+            .unwrap()
+            .get("udpPoolEnabled")
+            .is_none());
+        for enabled in [false, true] {
+            for protocol in ["tuic", "hysteria2"] {
+                let config: OutboundConfig = serde_json::from_value(serde_json::json!({
+                    "tag":"proxy", "protocol":protocol, "settings":{"udpPoolEnabled":enabled}
+                }))
+                .unwrap();
+                config.validate().unwrap();
+                let roundtrip: OutboundConfig =
+                    serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+                assert_eq!(roundtrip.settings.udp_pool_enabled, Some(enabled));
+            }
+            let outbound: OutboundConfig = serde_json::from_value(serde_json::json!({
+                "tag":"direct", "protocol":"freedom", "settings":{"udpPoolEnabled":enabled}
+            }))
+            .unwrap();
+            assert!(outbound.validate().is_err());
+            let inbound: InboundConfig = serde_json::from_value(serde_json::json!({
+                "tag":"in", "listen":"127.0.0.1", "port":443, "protocol":"tuic", "settings":{"udpPoolEnabled":enabled}
+            })).unwrap();
+            assert!(inbound.validate().is_err());
+        }
+        assert!(serde_json::from_value::<EndpointSettings>(
+            serde_json::json!({"udpPoolEnabled":"true"})
+        )
+        .is_err());
+    }
+}
+
+#[cfg(test)]
+mod mux_admission_tests {
+    use super::*;
+    #[test]
+    fn enabled_generic_mux_is_rejected_and_explicit_disabled_mux_normalizes_away() {
+        let base = serde_json::json!({"tag":"proxy","protocol":"vless","settings":{}});
+        let mut enabled = base.clone();
+        enabled["mux"] = serde_json::json!({"enabled":true});
+        assert!(serde_json::from_value::<OutboundConfig>(enabled).is_err());
+        let mut disabled = base;
+        disabled["mux"] = serde_json::json!({"enabled":false});
+        let endpoint: OutboundConfig = serde_json::from_value(disabled).unwrap();
+        assert!(serde_json::to_value(endpoint).unwrap().get("mux").is_none());
+    }
 }

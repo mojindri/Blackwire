@@ -19,6 +19,7 @@
 //!
 //!   - Inbound listen addresses / ports
 //!   - Outbound server addresses
+//!   - DNS upstreams and fallback policy
 //!   - TLS / REALITY key material on existing listeners
 //!   - New inbound or outbound tags
 //!
@@ -327,7 +328,7 @@ pub fn inbound_listener_changes(old: &Config, new: &Config) -> Vec<String> {
 
 /// Returns `true` when a validated config change needs a prepared in-process handover.
 ///
-/// Routing, DNS, sniffing, and supported inbound auth lists are hot-swappable via [`ReloadState::apply`].
+/// Routing, sniffing, and supported inbound auth lists are hot-swappable via [`ReloadState::apply`].
 /// Structural changes such as listeners, transport wrappers, and outbound definitions
 /// use a fresh `Instance` because the handler graph is built at startup. The runtime
 /// prepares it before atomically swapping, without restarting the process.
@@ -338,6 +339,7 @@ pub fn requires_instance_handover(old: &Config, new: &Config) -> bool {
 
     if old.metrics_addr != new.metrics_addr
         || old.profile != new.profile
+        || serialized_value_changed(&old.dns, &new.dns)
         || serialized_value_changed(&old.fast, &new.fast)
         || old.vision != new.vision
         || old.first_packet_boost != new.first_packet_boost
@@ -441,4 +443,32 @@ fn collect_outbound_tags(config: &Config) -> HashSet<String> {
         }
     }
     tags
+}
+
+#[cfg(test)]
+mod dns_policy_tests {
+    use super::*;
+    use blackwire_config::schema::DnsFallbackPolicy;
+
+    #[test]
+    fn dns_policy_and_upstream_changes_require_prepared_handover() {
+        let old: Config = serde_json::from_value(serde_json::json!({
+            "inbounds": [], "outbounds": [], "dns": {"servers": ["1.1.1.1"]}
+        }))
+        .unwrap();
+        assert!(!requires_instance_handover(&old, &old));
+        let mut new = old.clone();
+        new.dns.as_mut().unwrap().fallback = DnsFallbackPolicy::STRICT;
+        assert!(requires_instance_handover(&old, &new));
+        new = old.clone();
+        new.dns.as_mut().unwrap().servers = vec!["8.8.8.8".into()];
+        assert!(requires_instance_handover(&old, &new));
+        new = old.clone();
+        new.dns.as_mut().unwrap().query.upstream_selection =
+            blackwire_config::schema::DnsUpstreamSelection::Ordered;
+        assert!(requires_instance_handover(&old, &new));
+        new = old.clone();
+        new.dns = None;
+        assert!(requires_instance_handover(&old, &new));
+    }
 }

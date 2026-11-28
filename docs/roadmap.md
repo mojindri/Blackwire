@@ -7,6 +7,16 @@ Roadmap items are not release promises. A feature is not supported until it is
 implemented, tested, and promoted through [feature-matrix.md](feature-matrix.md)
 and [release.md](release.md).
 
+The phased shared-layer implementation checklist lives in
+[architecture-plan.md](architecture-plan.md). It tracks architecture work and
+the first shared TCP dialer extraction separately from feature promotion.
+
+Current scope (2026-10-12): Blackwire client development and future client
+releases are deferred at the user's request. Server/shared-core, protocol,
+CLI/control-plane and interoperability work remain active. Existing client/TUN
+backlog and evidence are retained for later reactivation. See the complete
+[done, pending and deferred checklist](todos.md).
+
 ## Traffic Policy
 
 Goal: abuse-prevention controls around public proxy/VPN experiments.

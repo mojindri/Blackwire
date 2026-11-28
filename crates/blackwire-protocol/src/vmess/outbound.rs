@@ -17,7 +17,7 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tracing::debug;
 
 use blackwire_app::context::Context;
-use blackwire_app::features::{OutboundConnectResult, OutboundHandler};
+use blackwire_app::features::{OutboundConnectResult, OutboundHandler, UdpOutboundSession};
 use blackwire_common::{tcp_connect, Address, BoxedStream, PrependedStream, ProxyError};
 
 use super::auth::{cmd_key, generate_auth_id};
@@ -65,6 +65,18 @@ impl VmessOutbound {
 impl OutboundHandler for VmessOutbound {
     fn tag(&self) -> &str {
         &self.tag
+    }
+
+    async fn open_udp_session(
+        &self,
+        _ctx: &Context,
+        dest: &Address,
+    ) -> Result<Option<Arc<dyn UdpOutboundSession>>, ProxyError> {
+        super::udp_session::validate_udp_target(dest)?;
+        let stream = tcp_connect(self.server).await?;
+        super::open_vmess_udp_session(Box::new(stream), &self.cmd_key, dest)
+            .await
+            .map(Some)
     }
 
     async fn connect(&self, _ctx: &Context, dest: &Address) -> Result<BoxedStream, ProxyError> {

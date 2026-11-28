@@ -1,0 +1,18 @@
+{
+  "checks": [
+    "eight full-size initial TUIC routes"
+  ],
+  "phases": [],
+  "traffic": {
+    "sent": 3054,
+    "received": 3054,
+    "missed": 0
+  },
+  "fixture": "real CLI + disposable MySQL + unmodified peer",
+  "success": false,
+  "error": "TimeoutError('fixture condition did not become true')",
+  "binaries": {
+    "/path/to/user/Blackwire/target/debug/blackwire": "af0446579149990535f5c5ad6abda138009a8f00de2fd046894c8dd6bd36942a",
+    "/opt/homebrew/Cellar/sing-box/1.13.13/bin/sing-box": "c7c0317f33cf30a253b3efbe206cd9094d35f40242ae029999c3855e49a46bd9"
+  }
+}

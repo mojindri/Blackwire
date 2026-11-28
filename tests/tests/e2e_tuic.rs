@@ -38,7 +38,7 @@ async fn spawn_udp_echo_server() -> (u16, tokio::task::JoinHandle<()>) {
     let socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
     let port = socket.local_addr().unwrap().port();
     let task = tokio::spawn(async move {
-        let mut buf = [0u8; 2048];
+        let mut buf = [0u8; 65535];
         loop {
             let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
                 break;
@@ -213,19 +213,135 @@ async fn tuic_v5_udp_datagram_roundtrip() {
     .expect("TUIC UDP connect timeout")
     .expect("TUIC UDP connect");
 
-    session
-        .send(
-            blackwire_common::Address::Ipv4(Ipv4Addr::LOCALHOST, echo_port),
-            b"tuic-v5-udp",
-        )
-        .await
-        .expect("TUIC UDP send");
-    let response = timeout(Duration::from_secs(5), session.recv())
-        .await
-        .expect("TUIC UDP response timeout")
-        .expect("TUIC UDP recv");
-    assert_eq!(response.data.as_ref(), b"tuic-v5-udp");
+    let mut association_id = None;
+    for size in [11, 8192, 1] {
+        let payload: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        session
+            .send(
+                blackwire_common::Address::Ipv4(Ipv4Addr::LOCALHOST, echo_port),
+                &payload,
+            )
+            .await
+            .expect("TUIC UDP send");
+        let response = timeout(Duration::from_secs(5), session.recv())
+            .await
+            .expect("TUIC UDP response timeout")
+            .expect("TUIC UDP recv");
+        association_id = Some(response.assoc_id);
+        assert_eq!(response.data.as_ref(), payload);
+    }
 
+    let closed_id = association_id.unwrap();
+    let mut control = session.connection().open_uni().await.unwrap();
+    control
+        .write_all(&blackwire_transport::tuic::encode_dissociate(closed_id))
+        .await
+        .unwrap();
+    control.finish().unwrap();
+    // Allow the server's post-auth control reader to retire this association.
+    assert!(timeout(
+        Duration::from_millis(50),
+        session.connection().read_datagram()
+    )
+    .await
+    .is_err());
+    let destination = blackwire_common::Address::Ipv4(Ipv4Addr::LOCALHOST, echo_port);
+    for (id, data) in [
+        (closed_id, b"closed".as_slice()),
+        (closed_id.wrapping_add(1), b"alive".as_slice()),
+    ] {
+        session
+            .connection()
+            .send_datagram(
+                blackwire_transport::tuic::encode_udp_packet(&blackwire_transport::TuicUdpPacket {
+                    assoc_id: id,
+                    pkt_id: 1,
+                    addr: destination.clone(),
+                    data: bytes::Bytes::copy_from_slice(data),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    let reply = blackwire_transport::tuic::decode_udp_packet(
+        timeout(Duration::from_secs(5), session.connection().read_datagram())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reply.assoc_id, closed_id.wrapping_add(1));
+    assert_eq!(reply.data.as_ref(), b"alive");
+    assert!(timeout(
+        Duration::from_millis(50),
+        session.connection().read_datagram()
+    )
+    .await
+    .is_err());
+
+    let _ = std::fs::remove_file(cert_path);
+    let _ = std::fs::remove_file(key_path);
+}
+
+#[tokio::test]
+async fn tuic_pooled_outbound_two_flows_roundtrip() {
+    use blackwire_app::features::OutboundHandler;
+    let tuic_port = unused_local_port();
+    let (cert_path, key_path) = write_dev_cert_files();
+    let _server =
+        blackwire_core::Instance::from_config(server_config(tuic_port, &cert_path, &key_path))
+            .await
+            .expect("TUIC server instance");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (echo_port, echo) = spawn_udp_echo_server().await;
+    let handler = blackwire_transport::TuicOutboundHandler::new_with_udp_pool(
+        tuic_udp_client_config(tuic_port),
+        "pooled".into(),
+    );
+    let destination = blackwire_common::Address::Domain("localhost".into(), echo_port);
+    let ctx = blackwire_app::Context::default();
+    let first = handler
+        .open_udp_session(&ctx, &destination)
+        .await
+        .unwrap()
+        .unwrap();
+    let second = handler
+        .open_udp_session(&ctx, &destination)
+        .await
+        .unwrap()
+        .unwrap();
+    first
+        .send(bytes::Bytes::from(vec![0x42; 8192]))
+        .await
+        .unwrap();
+    second
+        .send(bytes::Bytes::from_static(b"second"))
+        .await
+        .unwrap();
+    let (one, two) = timeout(Duration::from_secs(5), async {
+        tokio::join!(first.recv(), second.recv())
+    })
+    .await
+    .unwrap();
+    assert_eq!(one.unwrap().data, bytes::Bytes::from(vec![0x42; 8192]));
+    assert_eq!(two.unwrap().data.as_ref(), b"second");
+    drop(first);
+    second
+        .send(bytes::Bytes::from_static(b"still alive"))
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(5), second.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .data
+            .as_ref(),
+        b"still alive"
+    );
+    drop(second);
+    drop(handler);
+    echo.abort();
     let _ = std::fs::remove_file(cert_path);
     let _ = std::fs::remove_file(key_path);
 }

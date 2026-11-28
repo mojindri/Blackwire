@@ -1,219 +1,152 @@
-//! Trojan UDP ASSOCIATE relay over the TLS/TCP connection.
-//!
-//! Wire format matches Xray-core `proxy/trojan` (`PacketReader` / `PacketWriter`):
-//! `CMD 0x03` on the TCP/TLS stream, then per-packet SOCKS5 address + BE length +
-//! `\r\n` + payload (max 8192 bytes per packet). See
-//! <https://github.com/XTLS/Xray-core/tree/main/proxy/trojan>.
+//! Routed Trojan UDP ASSOCIATE over an authenticated stream.
+//! Framing remains `SOCKS5 address | u16 length | CRLF | payload` (max 8192).
 
-use std::net::IpAddr;
-use std::sync::Arc;
-use std::time::Duration;
-
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UdpSocket;
-
-use blackwire_app::dns::DnsModule;
-use blackwire_app::runtime_stats;
-use blackwire_app::{wait_for_user_write_budget, UserBandwidthDirection};
+use super::codec::{encode_udp_datagram, try_parse_udp_datagram};
+use crate::udp_relay::{routed_worker, Flow, UdpReplySink, FLOW_IDLE, FLOW_QUEUE, MAX_FLOWS};
+use async_trait::async_trait;
+use blackwire_app::{
+    context::Context, dispatcher::Dispatcher, runtime_stats, wait_for_user_write_budget,
+    UserBandwidthDirection,
+};
 use blackwire_common::{Address, BoxedStream, ProxyError};
+use bytes::{Bytes, BytesMut};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    sync::mpsc,
+    time::Instant,
+};
 
-use super::codec::{encode_udp_datagram_into, parse_udp_datagram};
+/// Cancellation-safe reader retaining partial frames across expiry timer ticks.
+struct PacketReader<R> {
+    stream: R,
+    buffered: BytesMut,
+}
+impl<R: AsyncRead + Unpin> PacketReader<R> {
+    fn new(stream: R) -> Self {
+        Self {
+            stream,
+            buffered: BytesMut::new(),
+        }
+    }
+    async fn next(&mut self) -> Result<Option<(Address, Bytes)>, ProxyError> {
+        loop {
+            if let Some(frame) = try_parse_udp_datagram(&self.buffered)? {
+                let offset = frame.consumed - frame.payload.len();
+                let destination = frame.address;
+                let consumed = frame.consumed;
+                return Ok(Some((
+                    destination,
+                    self.buffered.split_to(consumed).freeze().slice(offset..),
+                )));
+            }
+            // Parsing bounds both header and payload before requesting more bytes.
+            let mut chunk = [0; 4096];
+            let n = self.stream.read(&mut chunk).await?;
+            if n == 0 {
+                return if self.buffered.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(ProxyError::Protocol("truncated Trojan UDP frame".into()))
+                };
+            }
+            self.buffered.extend_from_slice(&chunk[..n]);
+        }
+    }
+}
 
-/// Relay Trojan UDP datagrams until the control stream closes.
-///
-/// Exchange is sequential (read datagram → forward to UDP → await reply → write reply),
-/// so a separate write task adds no real parallelism. The reply is written inline using
-/// a reusable encode buffer, eliminating one heap allocation per reply.
+struct Reply {
+    frame: Vec<u8>,
+    payload_len: usize,
+}
+struct StreamReplySink(mpsc::Sender<Reply>);
+#[async_trait]
+impl UdpReplySink for StreamReplySink {
+    async fn send(
+        &self,
+        _: &Context,
+        destination: &Address,
+        payload: Bytes,
+    ) -> Result<(), ProxyError> {
+        // Validate/encode before queueing, including the protocol's 8192-byte cap.
+        let frame = encode_udp_datagram(destination, &payload)?;
+        self.0
+            .send(Reply {
+                frame,
+                payload_len: payload.len(),
+            })
+            .await
+            .map_err(|_| ProxyError::Transport("Trojan UDP response writer closed".into()))
+    }
+}
+
+/// Shared route selection per datagram, with bounded destination workers and
+/// independent session replies. No failure path opens a direct socket.
 pub async fn relay_trojan_udp(
     stream: BoxedStream,
-    dns: Option<Arc<DnsModule>>,
-    inbound_tag: Arc<str>,
-    user: Option<Arc<str>>,
+    context: Context,
+    dispatcher: Arc<dyn Dispatcher>,
 ) -> Result<(), ProxyError> {
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let udp = Arc::new(
-        UdpSocket::bind("0.0.0.0:0")
-            .await
-            .map_err(|e| ProxyError::Transport(format!("Trojan UDP bind: {e}")))?,
-    );
-
-    let mut buf = vec![0u8; 65535];
-    // Accumulator with a cursor so consumed bytes are never memmoved until
-    // the prefix grows large enough to be worth compacting (amortised O(1)).
-    let mut acc = Vec::new();
-    let mut acc_pos = 0usize;
-    // Pre-allocated buffers — reused across every datagram exchange.
-    let mut reply_buf = vec![0u8; 65535];
-    let mut encode_buf = Vec::with_capacity(512);
-
-    loop {
-        // Compact only when more than half of acc is consumed prefix.
-        if acc_pos > 0 {
-            if acc_pos >= acc.len() {
-                acc.clear();
-                acc_pos = 0;
-            } else if acc_pos > acc.len() / 2 {
-                acc.drain(..acc_pos);
-                acc_pos = 0;
-            }
-        }
-
-        acc.reserve(4096);
-        let n = reader
-            .read(&mut buf)
-            .await
-            .map_err(|e| ProxyError::Transport(e.to_string()))?;
-        if n == 0 {
-            break;
-        }
-        acc.extend_from_slice(&buf[..n]);
-
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = PacketReader::new(reader);
+    let (tx, mut replies) = mpsc::channel::<Reply>(32);
+    let sink: Arc<dyn UdpReplySink> = Arc::new(StreamReplySink(tx));
+    let upload = async {
+        let mut flows = HashMap::<Address, Flow>::new();
+        let mut expiry = tokio::time::interval(Duration::from_secs(1));
+        expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            match parse_udp_datagram(&acc[acc_pos..]) {
-                Ok((dest, payload, consumed)) => {
-                    acc_pos += consumed;
-                    if payload.is_empty() {
-                        continue;
+            tokio::select! {
+                _ = expiry.tick() => {
+                    flows.retain(|_, flow| !flow.task.is_finished()
+                        && flow.activity.lock().unwrap().elapsed() < FLOW_IDLE);
+                }
+                packet = reader.next() => {
+                    let Some((destination, payload)) = packet? else { return Ok::<(), ProxyError>(()); };
+                    flows.retain(|_, flow| !flow.task.is_finished()
+                        && flow.activity.lock().unwrap().elapsed() < FLOW_IDLE);
+                    if !flows.contains_key(&destination) {
+                        if flows.len() >= MAX_FLOWS { continue; }
+                        let (tx, rx) = mpsc::channel(FLOW_QUEUE);
+                        let activity = Arc::new(Mutex::new(Instant::now()));
+                        let task = tokio::spawn(routed_worker(dispatcher.clone(), context.clone(),
+                            destination.clone(), sink.clone(), rx, activity.clone()));
+                        flows.insert(destination.clone(), Flow { packets: tx, task, activity });
                     }
-                    let upstream = resolve_udp_dest(&dest, dns.as_deref()).await?;
-                    wait_for_user_write_budget(
-                        user.as_deref(),
-                        UserBandwidthDirection::Upload,
-                        payload.len(),
-                    )
-                    .await;
-                    runtime_stats::record_relay_traffic(
-                        inbound_tag.as_ref(),
-                        user.as_deref(),
-                        payload.len() as u64,
-                        0,
-                    );
-                    if let Some(rn) =
-                        exchange_udp_datagram(&udp, upstream, payload, &mut reply_buf).await?
-                    {
-                        wait_for_user_write_budget(
-                            user.as_deref(),
-                            UserBandwidthDirection::Download,
-                            rn,
-                        )
-                        .await;
-                        runtime_stats::record_relay_traffic(
-                            inbound_tag.as_ref(),
-                            user.as_deref(),
-                            0,
-                            rn as u64,
-                        );
-                        encode_udp_datagram_into(&dest, &reply_buf[..rn], &mut encode_buf)?;
-                        writer
-                            .write_all(&encode_buf)
-                            .await
-                            .map_err(|e| ProxyError::Transport(e.to_string()))?;
-                        writer
-                            .flush()
-                            .await
-                            .map_err(|e| ProxyError::Transport(e.to_string()))?;
+                    let flow = flows.get(&destination).expect("admitted Trojan UDP flow");
+                    if flow.packets.try_send(payload).is_ok() {
+                        *flow.activity.lock().unwrap() = Instant::now();
                     }
                 }
-                Err(ProxyError::Protocol(_)) => {
-                    if acc.len() - acc_pos > 65507 {
-                        return Err(ProxyError::Protocol(
-                            "Trojan UDP datagram buffer overflow".into(),
-                        ));
-                    }
-                    break;
-                }
-                Err(e) => return Err(e),
             }
         }
-    }
-    Ok(())
-}
-
-/// Send one datagram to `upstream` and wait for a single reply on a shared socket.
-/// Writes the reply into `recv_buf` and returns the byte count, avoiding a per-call allocation.
-async fn exchange_udp_datagram(
-    sock: &UdpSocket,
-    upstream: std::net::SocketAddr,
-    data: &[u8],
-    recv_buf: &mut [u8],
-) -> Result<Option<usize>, ProxyError> {
-    sock.send_to(data, upstream)
-        .await
-        .map_err(|e| ProxyError::Transport(format!("Trojan UDP send: {e}")))?;
-
-    match tokio::time::timeout(Duration::from_secs(5), sock.recv_from(recv_buf)).await {
-        Ok(Ok((n, _))) if n > 0 => Ok(Some(n)),
-        Ok(Ok(_)) => Ok(None),
-        Ok(Err(e)) => Err(ProxyError::Transport(format!("Trojan UDP recv: {e}"))),
-        Err(_) => Ok(None),
-    }
-}
-
-async fn resolve_udp_dest(
-    dest: &Address,
-    dns: Option<&DnsModule>,
-) -> Result<std::net::SocketAddr, ProxyError> {
-    match dest {
-        Address::Ipv4(ip, port) => Ok(std::net::SocketAddr::new(IpAddr::V4(*ip), *port)),
-        Address::Ipv6(ip, port) => Ok(std::net::SocketAddr::new(IpAddr::V6(*ip), *port)),
-        Address::Domain(name, port) => {
-            if let Some(dns) = dns {
-                let ip = dns.resolve(name).await?.into_iter().next().ok_or_else(|| {
-                    ProxyError::DnsResolutionFailed(format!("{name}: no records"))
-                })?;
-                return Ok(std::net::SocketAddr::new(ip, *port));
-            }
-            let mut addrs = tokio::net::lookup_host((name.as_str(), *port))
-                .await
-                .map_err(|e| ProxyError::DnsResolutionFailed(format!("{name}: {e}")))?;
-            addrs
-                .next()
-                .ok_or_else(|| ProxyError::DnsResolutionFailed(name.clone()))
+    };
+    let download = async {
+        while let Some(reply) = replies.recv().await {
+            wait_for_user_write_budget(
+                context.user.as_deref(),
+                UserBandwidthDirection::Download,
+                reply.payload_len,
+            )
+            .await;
+            writer.write_all(&reply.frame).await?;
+            writer.flush().await?;
+            runtime_stats::record_relay_traffic(
+                &context.inbound_tag,
+                context.user.as_deref(),
+                0,
+                reply.payload_len as u64,
+            );
         }
-    }
+        Ok::<(), ProxyError>(())
+    };
+    tokio::select! { result = upload => result, result = download => result }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::trojan::codec::encode_udp_datagram;
-    use blackwire_common::Address;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[tokio::test]
-    async fn relay_returns_udp_reply_on_duplex() {
-        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let port = sock.local_addr().unwrap().port();
-        let echo = tokio::spawn(async move {
-            let mut buf = [0u8; 512];
-            let (n, peer) = sock.recv_from(&mut buf).await.unwrap();
-            sock.send_to(&buf[..n], peer).await.unwrap();
-        });
-
-        let (mut client, server) = tokio::io::duplex(8192);
-        let dest = Address::Ipv4(std::net::Ipv4Addr::LOCALHOST, port);
-        let dg = encode_udp_datagram(&dest, b"ping").unwrap();
-        let relay = tokio::spawn(async move {
-            relay_trojan_udp(
-                Box::new(server) as BoxedStream,
-                None,
-                Arc::from("trojan-udp-test"),
-                Some(Arc::from("trojan-user-test")),
-            )
-            .await
-            .unwrap();
-        });
-
-        client.write_all(&dg).await.unwrap();
-        client.flush().await.unwrap();
-        let mut acc = [0u8; 512];
-        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut acc))
-            .await
-            .expect("timeout")
-            .expect("read");
-        assert!(n > 0, "expected reply bytes");
-        drop(client);
-        echo.await.unwrap();
-        let _ = relay.await;
-    }
-}
+#[path = "udp_tests.rs"]
+mod tests;

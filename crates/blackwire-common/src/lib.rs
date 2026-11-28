@@ -16,8 +16,11 @@ pub mod address;
 pub mod aead;
 pub mod buf;
 pub mod connect;
+pub mod dns_runtime;
 pub mod error;
+pub mod host;
 pub mod relay;
+pub mod socket;
 pub mod socks5_address;
 pub mod splice;
 pub mod stream;
@@ -32,15 +35,18 @@ pub use buf::{
 };
 pub use connect::{
     clear_outbound_bypass_mark, clear_outbound_interface_index, outbound_bypass_mark,
-    outbound_interface_index, protect_udp_socket, protect_udp_socket_with_bypass_mark,
-    set_outbound_bypass_mark, set_outbound_interface_index, set_outbound_interface_name,
-    tcp_connect, tcp_connect_to, TCP_CONNECT_TIMEOUT,
+    outbound_interface_index, protect_std_udp_socket, protect_udp_socket,
+    protect_udp_socket_with_bypass_mark, set_outbound_bypass_mark, set_outbound_interface_index,
+    set_outbound_interface_name, tcp_connect, tcp_connect_to, udp_bind, udp_bind_dual_stack,
+    Dialer, TCP_CONNECT_TIMEOUT,
 };
 pub use error::ProxyError;
+pub use host::{lookup_system_host, Endpoint, ToEndpoints};
 pub use relay::{
     copy_bidirectional_with_idle, copy_bidirectional_with_idle_limits, domain_wire_len,
     with_handshake_timeout, RelayRateLimit, CONNECTION_IDLE_TIMEOUT,
 };
+pub use socket::{KeepaliveConfig, SocketConfig};
 pub use socks5_address::{
     decode_socks5_address, read_socks5_address, write_socks5_address, ATYP_DOMAIN, ATYP_IPV4,
     ATYP_IPV6,

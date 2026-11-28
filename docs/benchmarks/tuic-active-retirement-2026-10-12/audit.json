@@ -1,0 +1,79 @@
+[
+  {
+    "case": "private-forced",
+    "released_retired_peer_ports": 11,
+    "released_local_endpoints": 3,
+    "retirement_drops": 9,
+    "forced_drops": 6,
+    "held_replies": 3,
+    "traffic": {
+      "sent": 180,
+      "received": 154,
+      "missed": 26,
+      "unfinished": 0
+    },
+    "cleanup_passed": true,
+    "lifecycle_passed": false,
+    "strict_deadlines_passed": false,
+    "native_exit": 1
+  },
+  {
+    "case": "private-periodic",
+    "released_retired_peer_ports": 11,
+    "released_local_endpoints": 3,
+    "retirement_drops": 2,
+    "forced_drops": 0,
+    "held_replies": 4,
+    "traffic": {
+      "sent": 108,
+      "received": 93,
+      "missed": 15,
+      "unfinished": 0
+    },
+    "cleanup_passed": true,
+    "lifecycle_passed": true,
+    "strict_deadlines_passed": false,
+    "native_exit": 1
+  },
+  {
+    "case": "stock-forced",
+    "released_retired_peer_ports": 10,
+    "released_local_endpoints": 3,
+    "retirement_drops": 12,
+    "forced_drops": 6,
+    "held_replies": 4,
+    "traffic": {
+      "sent": 114,
+      "received": 94,
+      "missed": 20,
+      "unfinished": 0
+    },
+    "cleanup_passed": false,
+    "lifecycle_passed": false,
+    "strict_deadlines_passed": false,
+    "native_exit": 1
+  },
+  {
+    "case": "stock-periodic",
+    "released_retired_peer_ports": 10,
+    "released_local_endpoints": 3,
+    "retirement_drops": 6,
+    "forced_drops": 0,
+    "held_replies": 4,
+    "traffic": {
+      "sent": 156,
+      "received": 135,
+      "missed": 21,
+      "unfinished": 0
+    },
+    "cleanup_passed": false,
+    "lifecycle_passed": false,
+    "strict_deadlines_passed": false,
+    "native_exit": 1
+  },
+  {
+    "case": "excluded-mysql-startup",
+    "excluded": "MySQL startup EOF",
+    "native_exit": 1
+  }
+]

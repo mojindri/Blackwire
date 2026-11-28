@@ -634,6 +634,13 @@ async fn run_proxy(args: RunArgs) -> Result<()> {
                 };
 
                 if needs_handover {
+                    let previous_config = {
+                        let guard = live_instance.lock().await;
+                        let Some(running) = guard.as_ref() else {
+                            break;
+                        };
+                        Arc::clone(&running.config)
+                    };
                     let replacement = match prepare_instance_handover(
                         &live_instance,
                         Arc::clone(&new_config),
@@ -651,11 +658,23 @@ async fn run_proxy(args: RunArgs) -> Result<()> {
                         }
                     };
                     if let Err(error) = live_services.lock().await.apply(&effective).await {
+                        let failure = match restore_after_service_failure(
+                            &live_instance,
+                            replacement,
+                            previous_config,
+                        )
+                        .await
+                        {
+                            Ok(()) => error,
+                            Err(restore_error) => error.context(format!(
+                                "last-known-good instance restoration failed: {restore_error:#}"
+                            )),
+                        };
                         let _ = database
-                            .record_activation_failure(stored.revision, &error.to_string())
+                            .record_activation_failure(stored.revision, &format!("{failure:#}"))
                             .await;
                         observed_revision = stored.revision;
-                        error!(revision = stored.revision, %error, "runtime service handover failed; active instance retained");
+                        error!(revision = stored.revision, error = %failure, "runtime service handover failed");
                         continue;
                     }
                     let old = {
@@ -743,6 +762,25 @@ async fn prepare_instance_handover(
             Err(error)
         }
     }
+}
+
+/// Release the uncommitted replacement before restoring an exclusive listener.
+/// Prepared non-exclusive handovers still have their old instance in the slot.
+async fn restore_after_service_failure(
+    live_instance: &Arc<tokio::sync::Mutex<Option<RunningInstance>>>,
+    replacement: Instance,
+    previous_config: Arc<Config>,
+) -> Result<()> {
+    drop(replacement);
+    let mut guard = live_instance.lock().await;
+    if guard.is_none() {
+        let restored = Instance::from_config(instance_runtime_config(&previous_config)).await?;
+        guard.replace(RunningInstance {
+            config: previous_config,
+            instance: restored,
+        });
+    }
+    Ok(())
 }
 
 fn is_exclusive_bind_conflict(error: &anyhow::Error) -> bool {
@@ -1014,6 +1052,8 @@ async fn import_bootstrap_fixture(
                 geoip_file: routing.geoip_file.clone(),
                 geosite_file: routing.geosite_file.clone(),
                 dns_servers: routing.dns_servers.clone(),
+                dns_fallback: Some(routing.dns_fallback),
+                dns_query: Some(routing.dns_query),
                 rules: vec![],
                 balancers: vec![],
             },
@@ -1167,6 +1207,8 @@ async fn import_bootstrap_fixture(
 
     if let Some(dns) = &config.dns {
         routing.dns_servers.clone_from(&dns.servers);
+        routing.dns_fallback = dns.fallback;
+        routing.dns_query = dns.query;
     }
     revision = database
         .save_routing_dns(
@@ -1177,6 +1219,8 @@ async fn import_bootstrap_fixture(
                 geoip_file: routing.geoip_file,
                 geosite_file: routing.geosite_file,
                 dns_servers: routing.dns_servers,
+                dns_fallback: Some(routing.dns_fallback),
+                dns_query: Some(routing.dns_query),
                 rules: vec![],
                 balancers: vec![],
             },
@@ -1927,4 +1971,107 @@ fn init_tracing() {
         .with_target(true)
         .with_line_number(false)
         .init();
+}
+
+#[cfg(test)]
+mod handover_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn config(port: u16) -> Arc<Config> {
+        Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "inbounds": [{"tag": "socks", "listen": "127.0.0.1",
+                    "port": port, "protocol": "socks", "settings": {}}],
+                "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+            }))
+            .unwrap(),
+        )
+    }
+
+    async fn socks_ready(port: u16) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            stream.write_all(&[5, 1, 0]).await.unwrap();
+            let mut reply = [0; 2];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, [5, 0]);
+        })
+        .await
+        .expect("last-known-good listener must serve new connections");
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    #[tokio::test]
+    async fn service_failure_keeps_prepared_handover_old_instance() {
+        let port = free_port();
+        let previous = config(port);
+        let instance = Instance::from_config(Arc::clone(&previous)).await.unwrap();
+        let dispatcher = instance.dispatcher();
+        let live = Arc::new(tokio::sync::Mutex::new(Some(RunningInstance {
+            config: Arc::clone(&previous),
+            instance,
+        })));
+        let mut next = (*previous).clone();
+        next.inbounds.clear();
+        next.metrics_addr = Some("invalid-metrics-address".into());
+        let next = Arc::new(next);
+        let replacement = prepare_instance_handover(&live, instance_runtime_config(&next))
+            .await
+            .unwrap();
+        let mut services = RuntimeServices::start(&previous).unwrap();
+        assert!(services.apply(&next).await.is_err());
+        restore_after_service_failure(&live, replacement, Arc::clone(&previous))
+            .await
+            .unwrap();
+        let guard = live.lock().await;
+        let running = guard.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&running.config, &previous));
+        assert!(Arc::ptr_eq(&running.instance.dispatcher(), &dispatcher));
+        drop(guard);
+        socks_ready(port).await;
+    }
+
+    #[tokio::test]
+    async fn service_failure_restores_released_listener_and_drops_replacement() {
+        let port = free_port();
+        let previous = config(port);
+        let instance = Instance::from_config(Arc::clone(&previous)).await.unwrap();
+        let live = Arc::new(tokio::sync::Mutex::new(Some(RunningInstance {
+            config: Arc::clone(&previous),
+            instance,
+        })));
+        // Model the slot after exclusive preparation has released the old
+        // listener. No privileged TUN or OS-specific busy resource is required.
+        drop(live.lock().await.take());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut next = (*previous).clone();
+        next.metrics_addr = Some("invalid-metrics-address".into());
+        let next = Arc::new(next);
+        let replacement = Instance::from_config(instance_runtime_config(&next))
+            .await
+            .unwrap();
+        let mut services = RuntimeServices::start(&previous).unwrap();
+        assert!(services.apply(&next).await.is_err());
+        restore_after_service_failure(&live, replacement, Arc::clone(&previous))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &live.lock().await.as_ref().unwrap().config,
+            &previous
+        ));
+        socks_ready(port).await;
+        drop(live.lock().await.take());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _released = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    }
 }

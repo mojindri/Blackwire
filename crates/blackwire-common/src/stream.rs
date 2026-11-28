@@ -390,10 +390,12 @@ pub struct VisionStream<S> {
     read_direct_copy: bool,
     write_uuid_once: bool,
     write_direct_copy: bool,
+    write_padding_ended: bool,
     write_buf: Vec<u8>,
     write_pos: usize,
     write_pending_consumed: usize,
     write_pending_direct: bool,
+    write_pending_end: bool,
     server_inbound: bool,
 }
 
@@ -409,10 +411,12 @@ impl<S> VisionStream<S> {
             read_direct_copy: false,
             write_uuid_once: true,
             write_direct_copy: false,
+            write_padding_ended: false,
             write_buf: Vec::new(),
             write_pos: 0,
             write_pending_consumed: 0,
             write_pending_direct: false,
+            write_pending_end: false,
             server_inbound: false,
         }
     }
@@ -640,6 +644,10 @@ impl<S: AsyncWrite + Unpin> VisionStream<S> {
         }
         me.write_buf.clear();
         me.write_pos = 0;
+        if me.write_pending_end {
+            me.write_padding_ended = true;
+            me.write_pending_end = false;
+        }
         if me.write_pending_direct {
             me.write_direct_copy = true;
             me.write_pending_direct = false;
@@ -668,13 +676,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
             }
         }
 
-        if self.write_direct_copy {
+        if self.write_direct_copy || self.write_padding_ended {
             return Pin::new(&mut self.inner).poll_write(cx, buf);
         }
         if buf.is_empty() {
             return Pin::new(&mut self.inner).poll_write(cx, buf);
         }
 
+        // Vision content lengths are 16-bit; report only the bytes framed.
+        let buf = &buf[..buf.len().min(u16::MAX as usize)];
         let include_uuid = self.write_uuid_once;
         if include_uuid {
             self.write_uuid_once = false;
@@ -695,6 +705,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
         self.write_pos = 0;
         self.write_pending_consumed = buf.len();
         self.write_pending_direct = command == VISION_COMMAND_PADDING_DIRECT as u8;
+        self.write_pending_end = command == VISION_COMMAND_PADDING_END as u8;
 
         match self.as_mut().poll_drain_write_buf(cx) {
             Poll::Ready(Ok(())) => {

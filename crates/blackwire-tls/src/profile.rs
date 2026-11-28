@@ -23,10 +23,21 @@
 //! The `ClientHelloBuilder` reads this profile and constructs a ClientHello byte
 //! buffer that matches Chrome's JA3/JA4 fingerprint exactly.
 //!
-//! Operators can load the profile from `fingerprints/chrome-131.json` at
-//! startup so the fingerprint can be updated without recompiling.
+//! `from_json_file` loads reference or custom profiles for callers supplying
+//! profiles directly. Named runtime selection uses the supported built-ins;
+//! the reference JSON file is not loaded automatically at startup.
 
 use serde::{Deserialize, Serialize};
+
+/// GREASE behavior owned by the fingerprint subsystem, not a security protocol.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GreasePolicy {
+    /// Preserve Blackwire's existing Chrome-style placeholder placement.
+    #[default]
+    Chrome,
+    Disabled,
+}
 
 /// A complete TLS fingerprint profile describing what a ClientHello looks like.
 ///
@@ -34,6 +45,10 @@ use serde::{Deserialize, Serialize};
 /// The order of items within each list matters — it affects the fingerprint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FingerprintProfile {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub grease_policy: GreasePolicy,
     /// TLS cipher suites, in the exact order they appear in the ClientHello.
     ///
     /// These are 16-bit values defined in the TLS IANA registry.
@@ -47,6 +62,7 @@ pub struct FingerprintProfile {
     ///
     /// The order matters for JA3 fingerprinting. Chrome always uses the same
     /// extension order. A GREASE extension is inserted at a specific position.
+    #[serde(deserialize_with = "deserialize_extensions")]
     pub extensions: Vec<u16>,
 
     /// Elliptic curve "named groups" supported by the client.
@@ -69,6 +85,15 @@ pub struct FingerprintProfile {
 }
 
 impl FingerprintProfile {
+    /// Resolve supported built-in names. Unknown names never fall back silently.
+    /// `chrome` remains an alias for the existing Chrome 131 profile.
+    pub fn named(name: &str) -> anyhow::Result<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "chrome" | "chrome-131" => Ok(Self::chrome_131()),
+            _ => anyhow::bail!("unsupported fingerprint '{name}'; supported: chrome, chrome-131"),
+        }
+    }
+
     /// Return the hardcoded Chrome 131 fingerprint profile.
     ///
     /// This was extracted from a real Chrome 131.0.6778.108 ClientHello captured
@@ -79,6 +104,8 @@ impl FingerprintProfile {
     /// them dynamically per-connection, which is what Chrome does.
     pub fn chrome_131() -> Self {
         Self {
+            name: "chrome-131".to_string(),
+            grease_policy: GreasePolicy::Chrome,
             // Cipher suites — Chrome 131 order.
             // TLS 1.3 suites first (4865..4867), then TLS 1.2 (the rest).
             cipher_suites: vec![
@@ -151,21 +178,67 @@ impl FingerprintProfile {
         let raw = std::fs::read_to_string(path).map_err(|e| {
             anyhow::anyhow!("failed to read fingerprint file {}: {}", path.display(), e)
         })?;
-        // Strip JSON comments (lines starting with "_comment") by pre-processing.
-        // A proper JSON parser would reject these — we remove them first.
-        let cleaned: String = raw
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("\"_comment"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        serde_json::from_str(&cleaned)
+        // Metadata keys such as `_comment` are valid JSON and ignored by serde.
+        serde_json::from_str(&raw)
             .map_err(|e| anyhow::anyhow!("failed to parse fingerprint JSON: {}", e))
     }
+}
+
+fn deserialize_extensions<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<u16>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Extension {
+        Id(u16),
+        Named { id: u16 },
+    }
+    let extensions = Vec::<Extension>::deserialize(deserializer)?;
+    Ok(extensions
+        .into_iter()
+        .map(|extension| match extension {
+            Extension::Id(id) | Extension::Named { id } => id,
+        })
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_profiles_reject_unsupported_selections() {
+        for name in ["chrome", "chrome-131", " CHROME "] {
+            assert_eq!(FingerprintProfile::named(name).unwrap().name, "chrome-131");
+        }
+        for name in ["", "firefox", "randomized", "chrome-pq", "chrome-132"] {
+            assert!(FingerprintProfile::named(name).is_err());
+        }
+    }
+
+    #[test]
+    fn bundled_profile_loads_with_metadata_and_named_extensions() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fingerprints/chrome-131.json");
+        let loaded = FingerprintProfile::from_json_file(&path).unwrap();
+        let builtin = FingerprintProfile::chrome_131();
+        assert_eq!(loaded.cipher_suites, builtin.cipher_suites);
+        assert_eq!(loaded.extensions, builtin.extensions);
+        assert_eq!(loaded.supported_groups, builtin.supported_groups);
+        assert_eq!(loaded.alpn, builtin.alpn);
+        assert_eq!(loaded.signature_algorithms, builtin.signature_algorithms);
+        assert_eq!(loaded.grease_policy, GreasePolicy::Chrome);
+    }
+
+    #[test]
+    fn serialized_profiles_roundtrip_ids_and_policy() {
+        let mut profile = FingerprintProfile::chrome_131();
+        profile.grease_policy = GreasePolicy::Disabled;
+        let encoded = serde_json::to_string(&profile).unwrap();
+        let loaded: FingerprintProfile = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(loaded.extensions, profile.extensions);
+        assert_eq!(loaded.grease_policy, GreasePolicy::Disabled);
+    }
 
     // Checks that the Chrome 131 profile has the correct number of cipher suites.
     // Chrome 131 has 15 cipher suites (plus one GREASE added dynamically = 16 total).

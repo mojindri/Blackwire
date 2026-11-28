@@ -12,7 +12,7 @@ use rand::Rng;
 use x25519_dalek::{EphemeralSecret, PublicKey};
 
 use crate::grease::grease_u16;
-use crate::profile::FingerprintProfile;
+use crate::profile::{FingerprintProfile, GreasePolicy};
 use wire::put_u24;
 
 /// Builds a complete TLS ClientHello that matches the selected fingerprint.
@@ -117,9 +117,12 @@ impl ClientHelloBuilder {
         buf.put_u8(0x20); // session_id_len = 32
         buf.put_slice(session_id);
 
-        let cipher_count = 1 + self.profile.cipher_suites.len();
+        let grease = self.profile.grease_policy == GreasePolicy::Chrome;
+        let cipher_count = usize::from(grease) + self.profile.cipher_suites.len();
         buf.put_u16((cipher_count * 2) as u16);
-        buf.put_u16(grease_cipher);
+        if grease {
+            buf.put_u16(grease_cipher);
+        }
         for &cs in &self.profile.cipher_suites {
             buf.put_u16(cs);
         }

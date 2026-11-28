@@ -24,8 +24,8 @@ use blackwire_common::{with_handshake_timeout, BoxedStream, ProxyError};
 use blackwire_config::schema::{NetworkType, SecurityType, StreamSettingsConfig};
 use blackwire_transport::{
     accept_httpupgrade, build_tls_acceptor, grpc_serve, httpupgrade_listen_path,
-    normalize_splithttp_mode, shadowtls_accept, splithttp_accept, splithttp_listen_params,
-    tls_accept_with_acceptor, ws_accept, SplitHttpAcceptResult,
+    normalize_splithttp_mode, splithttp_accept, splithttp_listen_params, ws_accept, SecurityLayer,
+    ShadowTlsServerSecurity, SplitHttpAcceptResult, TlsServerSecurity,
 };
 
 // ── Query helpers ─────────────────────────────────────────────────────────────
@@ -82,7 +82,7 @@ pub(crate) fn uses_shadowtls(stream_settings: &Option<StreamSettingsConfig>) -> 
 /// full handshake on reconnect (~1 RTT saved per reconnecting client).
 pub(crate) struct TlsConnectionHandler {
     /// Pre-built acceptor shared across all connections to this inbound.
-    acceptor: std::sync::Arc<tokio_rustls::TlsAcceptor>,
+    security: TlsServerSecurity,
     handshake_timeout: Option<Duration>,
     inner: Arc<dyn ConnectionHandler>,
 }
@@ -105,7 +105,7 @@ impl TlsConnectionHandler {
         let acceptor = build_tls_acceptor(&cert_pem, &key_pem, &alpn_refs)
             .expect("pre-validated TLS config should build successfully");
         Arc::new(Self {
-            acceptor,
+            security: TlsServerSecurity::new(acceptor),
             handshake_timeout,
             inner,
         })
@@ -119,11 +119,8 @@ impl ConnectionHandler for TlsConnectionHandler {
         stream: BoxedStream,
         source: SocketAddr,
     ) -> Result<(), ProxyError> {
-        let tls_stream = with_handshake_timeout(
-            self.handshake_timeout,
-            tls_accept_with_acceptor(stream, self.acceptor.clone()),
-        )
-        .await?;
+        let tls_stream =
+            with_handshake_timeout(self.handshake_timeout, self.security.handshake(stream)).await?;
         self.inner.handle_connection(tls_stream, source).await
     }
 }
@@ -277,8 +274,7 @@ pub(crate) struct GrpcConnectionHandler {
 // ── ShadowTLS inbound handler ─────────────────────────────────────────────────
 
 pub(crate) struct ShadowTlsConnectionHandler {
-    password: String,
-    dest: String,
+    security: ShadowTlsServerSecurity,
     handshake_timeout: Option<Duration>,
     inner: Arc<dyn ConnectionHandler>,
 }
@@ -291,8 +287,7 @@ impl ShadowTlsConnectionHandler {
         inner: Arc<dyn ConnectionHandler>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            password: password.into(),
-            dest: dest.into(),
+            security: ShadowTlsServerSecurity::new(password.into().into_bytes(), dest.into()),
             handshake_timeout,
             inner,
         })
@@ -306,11 +301,8 @@ impl ConnectionHandler for ShadowTlsConnectionHandler {
         stream: BoxedStream,
         source: SocketAddr,
     ) -> Result<(), ProxyError> {
-        let stream = with_handshake_timeout(
-            self.handshake_timeout,
-            shadowtls_accept(stream, self.password.as_bytes(), &self.dest),
-        )
-        .await?;
+        let stream =
+            with_handshake_timeout(self.handshake_timeout, self.security.handshake(stream)).await?;
         self.inner.handle_connection(stream, source).await
     }
 }

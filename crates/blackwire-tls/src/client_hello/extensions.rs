@@ -2,6 +2,7 @@ use bytes::{BufMut, BytesMut};
 
 use super::wire::put_extension;
 use super::ClientHelloBuilder;
+use crate::profile::GreasePolicy;
 
 impl ClientHelloBuilder {
     /// Build the extensions block without the outer extensions length prefix.
@@ -41,7 +42,9 @@ impl ClientHelloBuilder {
         }
 
         // Chrome sends GREASE extensions so servers learn to ignore unknown IDs.
-        put_extension(&mut buf, grease_ext, &[0x00, 0x00]);
+        if self.profile.grease_policy == GreasePolicy::Chrome {
+            put_extension(&mut buf, grease_ext, &[0x00, 0x00]);
+        }
         buf
     }
 
@@ -67,10 +70,13 @@ impl ClientHelloBuilder {
     }
 
     fn ext_supported_groups(&self, buf: &mut BytesMut, grease_group: u16) {
-        let total_groups = 1 + self.profile.supported_groups.len();
+        let grease = self.profile.grease_policy == GreasePolicy::Chrome;
+        let total_groups = usize::from(grease) + self.profile.supported_groups.len();
         let mut data = BytesMut::new();
         data.put_u16((total_groups * 2) as u16);
-        data.put_u16(grease_group);
+        if grease {
+            data.put_u16(grease_group);
+        }
         for &g in &self.profile.supported_groups {
             data.put_u16(g);
         }
@@ -127,9 +133,11 @@ impl ClientHelloBuilder {
         let mut client_shares = BytesMut::new();
 
         // GREASE key share, then the real x25519 share used by REALITY ECDH.
-        client_shares.put_u16(grease_group);
-        client_shares.put_u16(1);
-        client_shares.put_u8(0x00);
+        if self.profile.grease_policy == GreasePolicy::Chrome {
+            client_shares.put_u16(grease_group);
+            client_shares.put_u16(1);
+            client_shares.put_u8(0x00);
+        }
         client_shares.put_u16(29); // x25519 named group
         client_shares.put_u16(32);
         client_shares.put_slice(x25519_pub);
@@ -150,6 +158,10 @@ impl ClientHelloBuilder {
     }
 
     fn ext_supported_versions(&self, buf: &mut BytesMut) {
+        if self.profile.grease_policy == GreasePolicy::Disabled {
+            put_extension(buf, 0x002B, &[0x06, 0x03, 0x04, 0x03, 0x03, 0x03, 0x02]);
+            return;
+        }
         put_extension(
             buf,
             0x002B,

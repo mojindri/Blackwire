@@ -5,7 +5,8 @@
 //!
 //! When the top-level `dns` block is configured (Xray/sing-box style), domain
 //! lookups use that module (e.g. Docker embedded DNS). Otherwise freedom falls
-//! back to `tokio::net::lookup_host` (OS resolver).
+//! back to shared system resolution, using protected DNS sockets when outbound
+//! protection is active.
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
@@ -18,15 +19,37 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use futures::stream::{self, StreamExt};
 use parking_lot::Mutex;
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::TcpStream;
 use tracing::debug;
 
 use blackwire_app::context::Context;
 use blackwire_app::dns::DnsModule;
-use blackwire_app::features::{OutboundConnectResult, OutboundHandler, UdpOutboundResponse};
-use blackwire_common::{
-    protect_udp_socket, tcp_connect, Address, BoxedStream, PooledStream, ProxyError,
+use blackwire_app::features::{
+    OutboundConnectResult, OutboundHandler, UdpOutboundResponse, UdpOutboundSession,
 };
+use blackwire_common::{tcp_connect, udp_bind, Address, BoxedStream, PooledStream, ProxyError};
+
+struct FreedomUdpSession {
+    socket: tokio::net::UdpSocket,
+    remote: SocketAddr,
+}
+
+#[async_trait]
+impl UdpOutboundSession for FreedomUdpSession {
+    async fn send(&self, payload: Bytes) -> Result<(), ProxyError> {
+        self.socket.send(&payload).await?;
+        Ok(())
+    }
+    async fn recv(&self) -> Result<UdpOutboundResponse, ProxyError> {
+        let mut buf = vec![0; 65535];
+        let n = self.socket.recv(&mut buf).await?;
+        buf.truncate(n);
+        Ok(UdpOutboundResponse {
+            source: Address::from(self.remote),
+            data: Bytes::from(buf),
+        })
+    }
+}
 
 const UDP_ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(3);
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
@@ -615,20 +638,10 @@ impl FreedomOutbound {
                 }
                 Ok(vec![SocketAddr::new(IpAddr::V6(*ip), *port)])
             }
-            Address::Domain(name, port) => {
-                if let Some(dns) = &self.dns {
-                    let ips = dns.resolve(name).await?;
-                    let addrs = ips
-                        .into_iter()
-                        .map(|ip| SocketAddr::new(ip, *port))
-                        .collect::<Vec<_>>();
-                    return self.filter_resolved_addrs(name, addrs);
-                }
-
-                let addrs = tokio::net::lookup_host((name.as_str(), *port))
-                    .await
-                    .map_err(|e| ProxyError::DnsResolutionFailed(format!("{name}: {e}")))?
-                    .collect::<Vec<_>>();
+            Address::Domain(name, _) => {
+                let addrs = blackwire_app::dns::DestinationResolver::new(self.dns.as_deref())
+                    .resolve_all(dest)
+                    .await?;
                 self.filter_resolved_addrs(name, addrs)
             }
         }
@@ -789,8 +802,7 @@ impl FreedomOutbound {
         } else {
             "0.0.0.0:0"
         };
-        let socket = UdpSocket::bind(bind_addr).await.map_err(ProxyError::Io)?;
-        protect_udp_socket(&socket)?;
+        let socket = udp_bind(bind_addr).await?;
         socket
             .send_to(payload.as_ref(), addr)
             .await
@@ -848,6 +860,45 @@ impl OutboundHandler for FreedomOutbound {
         ))
     }
 
+    async fn open_udp_session(
+        &self,
+        _ctx: &Context,
+        dest: &Address,
+    ) -> Result<Option<Arc<dyn UdpOutboundSession>>, ProxyError> {
+        let addrs = self.ordered_addrs(self.resolve_all(dest).await?);
+        let mut last_error = None;
+        for remote in addrs {
+            let result = async {
+                if self.deny_loopback && remote.ip().is_loopback() {
+                    return Err(ProxyError::Protocol(format!(
+                        "freedom outbound '{}' rejected loopback destination {remote}",
+                        self.tag
+                    )));
+                }
+                let bind = if remote.is_ipv6() {
+                    "[::]:0"
+                } else {
+                    "0.0.0.0:0"
+                };
+                let socket = udp_bind(bind).await?;
+                // Connected UDP preserves a stable source port and filters
+                // replies from peers outside this destination-bound flow.
+                socket.connect(remote).await?;
+                Ok::<_, ProxyError>(
+                    Arc::new(FreedomUdpSession { socket, remote }) as Arc<dyn UdpOutboundSession>
+                )
+            }
+            .await;
+            match result {
+                Ok(session) => return Ok(Some(session)),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            ProxyError::Transport("UDP session resolved to no endpoints".into())
+        }))
+    }
+
     async fn udp_roundtrip(
         &self,
         _ctx: &Context,
@@ -901,6 +952,57 @@ fn interleave_address_families(addrs: Vec<SocketAddr>, prefer_ipv6: bool) -> Vec
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[tokio::test]
+    async fn persistent_udp_rejects_loopback_and_ipv6_policy_before_binding() {
+        let loopback = FreedomOutbound::new("direct").with_deny_loopback(true);
+        assert!(matches!(
+            loopback
+                .open_udp_session(&Context::default(), &Address::Ipv4(Ipv4Addr::LOCALHOST, 53))
+                .await,
+            Err(ProxyError::Protocol(_))
+        ));
+        let ipv6 = FreedomOutbound::new("direct").with_reject_ipv6_literal(true);
+        assert!(matches!(
+            ipv6.open_udp_session(&Context::default(), &Address::Ipv6(Ipv6Addr::LOCALHOST, 53))
+                .await,
+            Err(ProxyError::Protocol(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn persistent_udp_filters_foreign_peer_and_preserves_empty_datagrams() {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let foreign = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = peer.local_addr().unwrap();
+        let session = FreedomOutbound::new("direct")
+            .open_udp_session(&Context::default(), &Address::from(address))
+            .await
+            .unwrap()
+            .unwrap();
+        session.send(Bytes::new()).await.unwrap();
+        let mut buf = [0; 32];
+        let (n, source) = tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0);
+        foreign.send_to(b"foreign", source).await.unwrap();
+        peer.send_to(b"valid", source).await.unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(1), session.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.source, Address::from(address));
+        assert_eq!(response.data.as_ref(), b"valid");
+        peer.send_to(b"", source).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(1), session.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .data
+            .is_empty());
+    }
 
     #[tokio::test]
     async fn deny_loopback_rejects_loopback_destinations_before_dialing() {

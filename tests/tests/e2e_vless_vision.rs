@@ -1,5 +1,6 @@
-//! VLESS with XTLS Vision flow over plain TCP (blackwire ↔ blackwire).
+//! VLESS with XTLS Vision flow over TLS on raw TCP (blackwire ↔ blackwire).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -65,14 +66,33 @@ fn parse_config(json: String) -> Arc<blackwire_config::schema::Config> {
     Arc::new(serde_json::from_str(&json).expect("config parse failed"))
 }
 
-fn server_config(vless_port: u16) -> Arc<blackwire_config::schema::Config> {
-    server_config_with_vision(vless_port, "")
+struct TestCertificates(PathBuf);
+
+impl TestCertificates {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("blackwire-vision-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path).expect("create certificate directory");
+        let directory = Self(path);
+        let (cert, key) = blackwire_transport::dev_self_signed().expect("self-signed certificate");
+        std::fs::write(directory.0.join("cert.pem"), cert).expect("write certificate");
+        std::fs::write(directory.0.join("key.pem"), key).expect("write private key");
+        directory
+    }
+}
+
+impl Drop for TestCertificates {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn server_config_with_vision(
     vless_port: u16,
     vision_json: &str,
+    certs: &TestCertificates,
 ) -> Arc<blackwire_config::schema::Config> {
+    let cert_path = serde_json::to_string(&certs.0.join("cert.pem")).unwrap();
+    let key_path = serde_json::to_string(&certs.0.join("key.pem")).unwrap();
     parse_config(format!(
         r#"{{
             "log": {{ "level": "info", "json": false }},
@@ -84,6 +104,11 @@ fn server_config_with_vision(
                 "port": {vless_port},
                 "settings": {{
                     "clients": [{{ "id": "{TEST_UUID}", "email": "vmess-grpc@example.test", "flow": "{VISION_FLOW}" }}]
+                }},
+                "streamSettings": {{
+                    "network": "tcp",
+                    "security": "tls",
+                    "tlsSettings": {{ "certificateFile": {cert_path}, "keyFile": {key_path} }}
                 }}
             }}],
             "outbounds": [{{ "tag": "freedom", "protocol": "freedom" }}],
@@ -109,6 +134,11 @@ fn client_config(socks_port: u16, vless_port: u16) -> Arc<blackwire_config::sche
                     "address": "127.0.0.1",
                     "port": {vless_port},
                     "users": [{{ "id": "{TEST_UUID}", "flow": "{VISION_FLOW}" }}]
+                }},
+                "streamSettings": {{
+                    "network": "tcp",
+                    "security": "tls",
+                    "tlsSettings": {{ "serverName": "localhost", "allowInsecure": true }}
                 }}
             }}],
             "routing": {{ "rules": [{{ "outboundTag": "vless-vision-out" }}] }}
@@ -117,16 +147,18 @@ fn client_config(socks_port: u16, vless_port: u16) -> Arc<blackwire_config::sche
 }
 
 #[tokio::test]
-async fn vless_vision_plain_tcp_echo() {
+async fn vless_vision_tls_echo() {
     let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
 
     let (echo_port, echo_task) = spawn_echo_server().await;
     let vless_port = unused_local_port();
     let socks_port = unused_local_port();
 
-    let _server = blackwire_core::Instance::from_config(server_config(vless_port))
-        .await
-        .expect("server start failed");
+    let certs = TestCertificates::new();
+    let _server =
+        blackwire_core::Instance::from_config(server_config_with_vision(vless_port, "", &certs))
+            .await
+            .expect("server start failed");
     let _client = blackwire_core::Instance::from_config(client_config(socks_port, vless_port))
         .await
         .expect("client start failed");
@@ -153,10 +185,12 @@ async fn vless_vision_direct_copy_disabled_still_relays() {
     let socks_port = unused_local_port();
 
     let vision = r#""vision": { "directCopy": "disabled", "maxPacketsToFilter": 4, "allowSpliceAfterDirect": false },"#;
-    let _server =
-        blackwire_core::Instance::from_config(server_config_with_vision(vless_port, vision))
-            .await
-            .expect("server start failed");
+    let certs = TestCertificates::new();
+    let _server = blackwire_core::Instance::from_config(server_config_with_vision(
+        vless_port, vision, &certs,
+    ))
+    .await
+    .expect("server start failed");
     let _client = blackwire_core::Instance::from_config(client_config(socks_port, vless_port))
         .await
         .expect("client start failed");

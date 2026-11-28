@@ -53,7 +53,17 @@ pub(crate) fn build_tuic_outbound(
     quic: Option<&QuicConfig>,
 ) -> Result<Arc<dyn blackwire_app::features::OutboundHandler>> {
     let client_config = parse_client_config(cfg, quic)?;
-    Ok(TuicOutboundHandler::new(client_config, cfg.tag.clone()))
+    Ok(if cfg.settings.tuic_udp_stream_relay == Some(true) {
+        TuicOutboundHandler::new_with_udp_stream_pool(
+            client_config,
+            cfg.tag.clone(),
+            std::num::NonZeroUsize::new(2),
+        )
+    } else if cfg.settings.udp_pool_enabled == Some(true) {
+        TuicOutboundHandler::new_with_udp_pool(client_config, cfg.tag.clone())
+    } else {
+        TuicOutboundHandler::new(client_config, cfg.tag.clone())
+    })
 }
 
 fn parse_server_config(

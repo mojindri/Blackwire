@@ -23,11 +23,13 @@ mod relay;
 pub mod router;
 pub mod runtime_stats;
 pub mod sniff;
+#[doc(hidden)]
+pub mod udp_relay;
 pub mod user_bandwidth;
 pub mod user_limits;
 
 pub use balancer::Balancer;
-pub use context::Context;
+pub use context::{Context, PlatformIdentity};
 pub use dispatcher::Dispatcher;
 pub use features::{ConnectionHandler, InboundHandler, OutboundHandler};
 pub use health::{HealthChecker, HealthStates, OutboundState};
@@ -40,3 +42,6 @@ pub use user_bandwidth::{
     wait_for_user_write_budget, UserBandwidthDirection, UserBandwidthLimit,
 };
 pub use user_limits::{UserConnectionLimiter, UserConnectionPermit};
+
+#[cfg(test)]
+mod udp_sniff_tests;

@@ -424,7 +424,6 @@ mod tests {
     use super::complete_tls13_server_handshake;
     use super::CipherSuite;
     use crate::reality::parse_client_hello;
-    use crate::Tls13Stream;
 
     #[test]
     fn client_hello_key_share_matches_builder() {
@@ -655,17 +654,14 @@ mod tests {
         tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let accepted = srv.accept_with_key(Box::new(tcp)).await.unwrap();
-            let cover_profile = accepted.cover_profile;
-            let mut stream = accepted.stream;
-            let keys = complete_tls13_server_handshake(
-                &mut stream,
-                &accepted.auth_key,
-                "www.example.com",
-                cover_profile.as_ref(),
-            )
-            .await
-            .unwrap();
-            let mut tls = Tls13Stream::new_server(stream, keys);
+            use crate::security::{RealityTlsServerSecurity, SecurityLayer};
+            let (security, stream) =
+                RealityTlsServerSecurity::from_accepted(accepted, "www.example.com");
+            let mut tls = security.handshake(stream).await.unwrap();
+            assert!(tls
+                .as_ref()
+                .as_any()
+                .is::<blackwire_common::DirectCopyStream>());
             let mut buf = [0u8; 4];
             tls.read_exact(&mut buf).await.unwrap();
             assert_eq!(&buf, b"ping");
@@ -680,7 +676,12 @@ mod tests {
             sni: "www.example.com".to_string(),
             fingerprint: "chrome".to_string(),
         });
-        let mut stream = client.dial().await.expect("client dial");
+        use crate::security::SecurityLayer;
+        let tcp = blackwire_common::tcp_connect(addr).await.unwrap();
+        let mut stream = client
+            .handshake(Box::new(tcp))
+            .await
+            .expect("client handshake");
         stream.write_all(b"ping").await.unwrap();
         let mut reply = [0u8; 4];
         stream.read_exact(&mut reply).await.unwrap();

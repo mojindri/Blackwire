@@ -333,6 +333,8 @@ impl Database {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM stream_settings WHERE revision_id=? AND endpoint_kind='inbound' AND endpoint_id=?")
+            .bind(revision).bind(id).execute(&mut *tx).await?;
         Database::publish_revision(&mut tx, revision, class).await?;
         tx.commit().await?;
         Ok(mutation_result(
@@ -382,6 +384,15 @@ impl Database {
         sqlx::query("INSERT INTO stream_settings (revision_id,endpoint_kind,endpoint_id,network,security) VALUES (?,'outbound',?,?,?) ON DUPLICATE KEY UPDATE network=VALUES(network),security=VALUES(security)")
             .bind(revision).bind(id).bind(&input.transport).bind(&input.security).execute(&mut *tx).await?;
         write_outbound_details(&mut tx, revision, id, &input).await?;
+        if !matches!(input.protocol.as_str(), "tuic" | "hysteria2") {
+            // A protocol switch must not carry a QUIC-only setting into another handler.
+            sqlx::query("UPDATE outbound_protocol_settings SET udp_pool_enabled=NULL WHERE revision_id=? AND outbound_id=?")
+                .bind(revision).bind(id).execute(&mut *tx).await?;
+        }
+        if input.protocol != "tuic" {
+            sqlx::query("UPDATE outbound_protocol_settings SET tuic_udp_stream_relay=NULL WHERE revision_id=? AND outbound_id=?")
+                .bind(revision).bind(id).execute(&mut *tx).await?;
+        }
         Database::publish_revision(&mut tx, revision, class).await?;
         tx.commit().await?;
         Ok(mutation_result(&state, revision, class, "Outbound saved"))
@@ -403,6 +414,8 @@ impl Database {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM stream_settings WHERE revision_id=? AND endpoint_kind='outbound' AND endpoint_id=?")
+            .bind(revision).bind(id).execute(&mut *tx).await?;
         Database::publish_revision(&mut tx, revision, class).await?;
         tx.commit().await?;
         Ok(mutation_result(&state, revision, class, "Outbound deleted"))
@@ -547,12 +560,14 @@ async fn write_outbound_details(
             .bind(settings.address.as_ref().or(settings.server.as_ref()).or(input.address.as_ref())).bind(settings.port.or(input.port))
             .bind(&settings.domain_strategy).bind(settings.deny_loopback).bind(settings.reject_ipv6_literal)
             .bind(revision).bind(id).execute(&mut **tx).await?;
-        sqlx::query("INSERT INTO outbound_protocol_settings (revision_id,outbound_id,password_value,auth_value,method,uuid_value,flow,server_name,skip_certificate_verify,endpoint_shards) VALUES (?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE password_value=VALUES(password_value),auth_value=VALUES(auth_value),method=VALUES(method),uuid_value=VALUES(uuid_value),flow=VALUES(flow),server_name=VALUES(server_name),skip_certificate_verify=VALUES(skip_certificate_verify),endpoint_shards=VALUES(endpoint_shards)")
+        sqlx::query("INSERT INTO outbound_protocol_settings (revision_id,outbound_id,password_value,auth_value,method,uuid_value,flow,server_name,skip_certificate_verify,endpoint_shards,udp_pool_enabled,tuic_udp_stream_relay) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE password_value=VALUES(password_value),auth_value=VALUES(auth_value),method=VALUES(method),uuid_value=VALUES(uuid_value),flow=VALUES(flow),server_name=VALUES(server_name),skip_certificate_verify=VALUES(skip_certificate_verify),endpoint_shards=VALUES(endpoint_shards),udp_pool_enabled=COALESCE(VALUES(udp_pool_enabled),udp_pool_enabled),tuic_udp_stream_relay=COALESCE(VALUES(tuic_udp_stream_relay),tuic_udp_stream_relay)")
             .bind(revision).bind(id)
             .bind(password.map(|value| value.as_bytes()))
             .bind(auth.map(|value| value.as_bytes()))
             .bind(&settings.method).bind(uuid).bind(flow).bind(&settings.server_name)
             .bind(settings.skip_cert_verify).bind(settings.endpoint_shards.map(|value| value as u64))
+            .bind(settings.udp_pool_enabled)
+            .bind(settings.tuic_udp_stream_relay)
             .execute(&mut **tx).await?;
         write_endpoint_tuning(tx, revision, "outbound", id, settings).await?;
     }
@@ -569,10 +584,27 @@ async fn write_stream_details(
     id: i64,
     stream: &StreamSettingsConfig,
 ) -> StoreResult<()> {
+    if let Some(socket) = &stream.sockopt {
+        let keepalive = socket.keepalive.as_ref();
+        sqlx::query("INSERT INTO socket_settings (revision_id,endpoint_kind,endpoint_id,routing_mark,tcp_fast_open,nodelay,recv_buffer_size,send_buffer_size,connect_timeout_ms,keepalive_idle_secs,keepalive_interval_secs,keepalive_retries) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE routing_mark=VALUES(routing_mark),tcp_fast_open=VALUES(tcp_fast_open),nodelay=VALUES(nodelay),recv_buffer_size=VALUES(recv_buffer_size),send_buffer_size=VALUES(send_buffer_size),connect_timeout_ms=VALUES(connect_timeout_ms),keepalive_idle_secs=VALUES(keepalive_idle_secs),keepalive_interval_secs=VALUES(keepalive_interval_secs),keepalive_retries=VALUES(keepalive_retries)")
+            .bind(revision).bind(kind).bind(id).bind(socket.routing_mark).bind(socket.tcp_fast_open).bind(socket.nodelay)
+            .bind(socket.recv_buffer_size).bind(socket.send_buffer_size).bind(socket.connect_timeout_ms)
+            .bind(keepalive.map(|value|value.idle_secs)).bind(keepalive.map(|value|value.interval_secs)).bind(keepalive.map(|value|value.retries))
+            .execute(&mut **tx).await?;
+    } else {
+        sqlx::query(
+            "DELETE FROM socket_settings WHERE revision_id=? AND endpoint_kind=? AND endpoint_id=?",
+        )
+        .bind(revision)
+        .bind(kind)
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    }
     if let Some(tls) = &stream.tls_settings {
-        sqlx::query("INSERT INTO tls_settings (revision_id,endpoint_kind,endpoint_id,server_name,allow_insecure,certificate_file,key_file) VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE server_name=VALUES(server_name),allow_insecure=VALUES(allow_insecure),certificate_file=VALUES(certificate_file),key_file=VALUES(key_file)")
+        sqlx::query("INSERT INTO tls_settings (revision_id,endpoint_kind,endpoint_id,server_name,allow_insecure,certificate_file,key_file,fingerprint) VALUES (?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE server_name=VALUES(server_name),allow_insecure=VALUES(allow_insecure),certificate_file=VALUES(certificate_file),key_file=VALUES(key_file),fingerprint=VALUES(fingerprint)")
             .bind(revision).bind(kind).bind(id).bind(&tls.server_name).bind(tls.allow_insecure)
-            .bind(&tls.certificate_file).bind(&tls.key_file).execute(&mut **tx).await?;
+            .bind(&tls.certificate_file).bind(&tls.key_file).bind(&tls.fingerprint).execute(&mut **tx).await?;
         sqlx::query(
             "DELETE FROM tls_alpn WHERE revision_id=? AND endpoint_kind=? AND endpoint_id=?",
         )
@@ -877,6 +909,24 @@ fn validate_inbound(input: &InboundWrite) -> StoreResult<()> {
             input.protocol
         )));
     }
+    if input
+        .settings
+        .as_ref()
+        .is_some_and(|settings| settings.udp_pool_enabled.is_some())
+    {
+        return Err(StoreError::InvalidConfiguration(
+            "udpPoolEnabled is an outbound-only setting".into(),
+        ));
+    }
+    if input
+        .settings
+        .as_ref()
+        .is_some_and(|settings| settings.tuic_udp_stream_relay.is_some())
+    {
+        return Err(StoreError::InvalidConfiguration(
+            "tuicUdpStreamRelay is an outbound-only setting".into(),
+        ));
+    }
     validate_transport_security(&input.protocol, &input.transport, &input.security)
 }
 
@@ -901,6 +951,26 @@ fn validate_outbound(input: &OutboundWrite) -> StoreResult<()> {
     {
         return Err(StoreError::InvalidConfiguration(
             "non-freedom outbounds require a server address and port".into(),
+        ));
+    }
+    if input
+        .settings
+        .as_ref()
+        .is_some_and(|settings| settings.udp_pool_enabled.is_some())
+        && !matches!(input.protocol.as_str(), "hysteria2" | "tuic")
+    {
+        return Err(StoreError::InvalidConfiguration(
+            "udpPoolEnabled requires a TUIC or Hysteria2 outbound".into(),
+        ));
+    }
+    if input.protocol != "tuic"
+        && input
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.tuic_udp_stream_relay.is_some())
+    {
+        return Err(StoreError::InvalidConfiguration(
+            "tuicUdpStreamRelay requires a TUIC outbound".into(),
         ));
     }
     validate_transport_security(&input.protocol, &input.transport, &input.security)

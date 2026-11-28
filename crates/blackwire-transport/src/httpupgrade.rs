@@ -3,9 +3,8 @@
 //! After the HTTP/1.1 `101 Switching Protocols` handshake the connection is a
 //! raw byte tunnel (not a WebSocket frame codec).
 
-use blackwire_common::{BoxedStream, PrependedStream, ProxyError};
+use blackwire_common::{tcp_connect, BoxedStream, PrependedStream, ProxyError};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 
 use blackwire_config::schema::StreamSettingsConfig;
 
@@ -19,8 +18,7 @@ pub async fn dial_httpupgrade(
 ) -> Result<BoxedStream, ProxyError> {
     let (path, host) = httpupgrade_path_host(stream_settings, dest_domain);
 
-    let mut stream = TcpStream::connect(server).await?;
-    stream.set_nodelay(true)?;
+    let mut stream = tcp_connect(server).await?;
 
     let request = format!(
         "GET {path} HTTP/1.1\r\n\
@@ -259,6 +257,54 @@ pub fn httpupgrade_listen_path(stream_settings: &StreamSettingsConfig) -> Option
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn dial_httpupgrade_preserves_buffered_tunnel_bytes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut total = 0;
+            let first = read_limited_http_line(&mut reader, &mut total, "too large")
+                .await
+                .unwrap();
+            assert_eq!(first, "GET / HTTP/1.1\r\n");
+            loop {
+                let line = read_limited_http_line(&mut reader, &mut total, "too large")
+                    .await
+                    .unwrap();
+                assert!(!line.is_empty());
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            reader.get_mut().write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\ntunnel"
+            ).await.unwrap();
+            let mut request = [0; 4];
+            reader.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"ping");
+        });
+        let mut stream = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            dial_httpupgrade(addr, "localhost", &StreamSettingsConfig::default()),
+        )
+        .await
+        .expect("upgrade handshake should complete")
+        .unwrap();
+        let mut response = [0; 6];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            stream.read_exact(&mut response),
+        )
+        .await
+        .expect("buffered tunnel bytes should be delivered")
+        .unwrap();
+        assert_eq!(&response, b"tunnel");
+        stream.write_all(b"ping").await.unwrap();
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn limited_http_line_rejects_oversized_request_line_before_allocating_it() {

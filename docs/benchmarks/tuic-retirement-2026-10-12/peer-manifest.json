@@ -1,0 +1,42 @@
+{
+  "purpose": "private peer cleanup identity fix; not an unmodified peer",
+  "modules": {
+    "sing-box": {
+      "Path": "github.com/sagernet/sing-box",
+      "Version": "v1.13.13",
+      "Info": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-box/@v/v1.13.13.info",
+      "GoMod": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-box/@v/v1.13.13.mod",
+      "Zip": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-box/@v/v1.13.13.zip",
+      "Dir": "/path/to/user/go/pkg/mod/github.com/sagernet/sing-box@v1.13.13",
+      "Sum": "h1:pkaR7I3E4a3dx/Cln1ReOQRLzrPe33IOTxnM7ogHwLk=",
+      "GoModSum": "h1:PwioRu+Xwn6FUz9iYxgmd27jg3JLIvoSasyxC22vHms=",
+      "Origin": {
+        "VCS": "git",
+        "URL": "https://github.com/sagernet/sing-box",
+        "Hash": "55260b54571e1776d6b8bc278b5bb71327a6a23e",
+        "Ref": "refs/tags/v1.13.13"
+      }
+    },
+    "sing-quic": {
+      "Path": "github.com/sagernet/sing-quic",
+      "Version": "v0.6.1",
+      "Info": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-quic/@v/v0.6.1.info",
+      "GoMod": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-quic/@v/v0.6.1.mod",
+      "Zip": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-quic/@v/v0.6.1.zip",
+      "Dir": "/path/to/user/go/pkg/mod/github.com/sagernet/sing-quic@v0.6.1",
+      "Sum": "h1:lx0tcm99wIA1RkyvILNzRSsMy1k7TTQYIhx71E/WBlw=",
+      "GoModSum": "h1:K5bWvITOm4vE10fwLfrWpw27bCoVJ+tfQ79tOWg+Ko8=",
+      "Origin": {
+        "VCS": "git",
+        "URL": "https://github.com/sagernet/sing-quic",
+        "Hash": "907fec5e8e6b973ff6a06f22b9aae010e17c96b0"
+      }
+    }
+  },
+  "baseline_exit": 1,
+  "fixed_exit": 0,
+  "patch_before_sha256": "74d350eafee7c67e9ca74769c0a2e6345464423bc93a25172171be2a939843b5",
+  "patch_after_sha256": "046316cb805e20bfd58ec17ccf0ac9e59ff847f045ace00aaa14bb938185db6b",
+  "binary_sha256": "82b08f792e8ba0a53066edd2fa1c213f4f4528b7063d3126419e700a2e70bf6b",
+  "test_sha256": "d423b10aaef80beb308e198478e6845fdedbe60212c7100ca5cda2045b60d610"
+}

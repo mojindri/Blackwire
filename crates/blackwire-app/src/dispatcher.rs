@@ -47,7 +47,6 @@ macro_rules! relay_log {
 ///
 /// Slow DNS during routing would stall the entire connection dispatch, so we cap
 /// the budget well below the connection handshake timeout.
-const ROUTING_DNS_TIMEOUT: Duration = Duration::from_secs(3);
 const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum time Fast Profile waits for client bytes before validating a pooled socket.
 ///
@@ -73,7 +72,7 @@ use tokio::net::TcpStream;
 
 use crate::context::Context;
 use crate::dns::DnsModule;
-use crate::features::{OutboundHandler, UdpOutboundResponse};
+use crate::features::{OutboundHandler, UdpOutboundResponse, UdpOutboundSession};
 use crate::metrics::{
     record_connection_accepted, record_connection_closed, record_connection_plan_selected,
     record_dns, record_dns_prefetch, record_early_payload, record_early_payload_written,
@@ -148,6 +147,64 @@ impl BufferedTrafficRecorder {
     }
 }
 
+/// A routed UDP target, after FakeIP restoration and shared route selection.
+/// Consumers may reuse a session only while destination and handler identity
+/// remain unchanged. Selection itself does not open an association or send data.
+pub struct UdpOutboundRoute {
+    pub context: Context,
+    pub destination: Address,
+    pub outbound_tag: Arc<str>,
+    pub handler: Arc<dyn OutboundHandler>,
+}
+
+impl UdpOutboundRoute {
+    pub async fn open_session(&self) -> Result<Option<Arc<dyn UdpOutboundSession>>, ProxyError> {
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            OUTBOUND_CONNECT_TIMEOUT,
+            self.handler
+                .open_udp_session(&self.context, &self.destination),
+        )
+        .await
+        .map_err(|_| ProxyError::Timeout)
+        .and_then(|result| result);
+        if !matches!(&result, Ok(None)) {
+            record_outbound_connect(
+                &self.context.inbound_tag,
+                &self.outbound_tag,
+                started.elapsed(),
+            );
+        }
+        result
+    }
+
+    pub async fn roundtrip(
+        &self,
+        payload: bytes::Bytes,
+    ) -> Result<Option<UdpOutboundResponse>, ProxyError> {
+        let started = Instant::now();
+        let result = tokio::time::timeout(OUTBOUND_CONNECT_TIMEOUT,
+            self.handler.udp_roundtrip(&self.context, &self.destination, payload)).await
+            .map_err(|_| ProxyError::Timeout).and_then(|result| result)
+            .map_err(|error| {
+                warn!(outbound = %self.outbound_tag, dest = %self.destination, %error, "UDP outbound failed");
+                error
+            });
+        record_outbound_connect(
+            &self.context.inbound_tag,
+            &self.outbound_tag,
+            started.elapsed(),
+        );
+        result
+    }
+
+    pub fn same_target(&self, other: &Self) -> bool {
+        self.destination == other.destination
+            && self.outbound_tag == other.outbound_tag
+            && Arc::ptr_eq(&self.handler, &other.handler)
+    }
+}
+
 /// The dispatcher connects inbounds to outbounds by consulting the router
 /// and relaying bytes.
 #[async_trait]
@@ -188,6 +245,26 @@ pub trait Dispatcher: Send + Sync + 'static {
         ctx: &Context,
         dest: &Address,
     ) -> Result<BoxedStream, ProxyError>;
+
+    /// Prepare shared UDP routing for a session-capable consumer. Custom
+    /// dispatchers may return `None` to keep their existing datagram behavior.
+    async fn prepare_udp_route(
+        &self,
+        _ctx: Context,
+        _dest: Address,
+    ) -> Result<Option<UdpOutboundRoute>, ProxyError> {
+        Ok(None)
+    }
+
+    /// Payload-aware route preparation; default preserves custom dispatchers.
+    async fn prepare_udp_route_with_payload(
+        &self,
+        ctx: Context,
+        dest: Address,
+        _payload: &[u8],
+    ) -> Result<Option<UdpOutboundRoute>, ProxyError> {
+        self.prepare_udp_route(ctx, dest).await
+    }
 
     /// Route one UDP datagram through the selected outbound and wait for one reply.
     async fn dispatch_udp_datagram(
@@ -471,6 +548,7 @@ impl Dispatcher for DefaultDispatcher {
         mut inbound_stream: BoxedStream,
         early_payload: Option<Vec<u8>>,
     ) -> Result<(), ProxyError> {
+        ctx.set_target(dest.clone(), blackwire_common::Network::Tcp);
         let sniff_cfg = self.sniffing.load().get(&*ctx.inbound_tag).cloned();
         if let Some(cfg) = sniff_cfg {
             if cfg.enabled {
@@ -506,6 +584,9 @@ impl Dispatcher for DefaultDispatcher {
                 ctx = ctx.with_sniff(sniff.protocol, sniff.domain);
             }
         }
+
+        dest = self.restore_fakeip_destination(&dest).into_owned();
+        ctx.set_target(dest.clone(), blackwire_common::Network::Tcp);
 
         let start = Instant::now();
         let early_payload_len = early_payload.as_ref().map_or(0, Vec::len);
@@ -711,6 +792,25 @@ impl Dispatcher for DefaultDispatcher {
         DefaultDispatcher::connect_outbound(self, ctx, dest).await
     }
 
+    async fn prepare_udp_route(
+        &self,
+        ctx: Context,
+        dest: Address,
+    ) -> Result<Option<UdpOutboundRoute>, ProxyError> {
+        self.route_udp(ctx, dest).await.map(Some)
+    }
+
+    async fn prepare_udp_route_with_payload(
+        &self,
+        ctx: Context,
+        dest: Address,
+        payload: &[u8],
+    ) -> Result<Option<UdpOutboundRoute>, ProxyError> {
+        self.route_udp_with_payload(ctx, dest, payload)
+            .await
+            .map(Some)
+    }
+
     async fn dispatch_udp_datagram(
         &self,
         ctx: Context,
@@ -841,25 +941,47 @@ impl DefaultDispatcher {
             .stream)
     }
 
-    /// Route one UDP packet through the configured outbound graph.
-    pub async fn dispatch_udp_datagram(
+    async fn route_udp_with_payload(
         &self,
-        ctx: Context,
-        dest: Address,
-        payload: bytes::Bytes,
-    ) -> Result<Option<UdpOutboundResponse>, ProxyError> {
+        mut ctx: Context,
+        mut dest: Address,
+        payload: &[u8],
+    ) -> Result<UdpOutboundRoute, ProxyError> {
+        ctx.set_target(dest.clone(), blackwire_common::Network::Udp);
+        let settings = self.sniffing.load().get(&*ctx.inbound_tag).cloned();
+        if let Some(settings) = settings {
+            let mut sniff = crate::sniff::analyze_datagram(payload, &settings);
+            if sniff.protocol.is_none()
+                && settings.enabled
+                && !settings.metadata_only
+                && settings
+                    .dest_override
+                    .iter()
+                    .any(|protocol| protocol == "quic")
+                && ctx.sniffed_protocol.as_deref() == Some("quic")
+            {
+                sniff = crate::sniff::SniffResult {
+                    protocol: ctx.sniffed_protocol.as_deref().map(str::to_string),
+                    domain: ctx.sniffed_domain.as_deref().map(str::to_string),
+                };
+            }
+            dest = crate::sniff::apply_dest_override(dest, &sniff, &settings);
+            ctx = ctx.with_sniff(sniff.protocol, sniff.domain);
+        } else if ctx.sniffed_protocol.as_deref() == Some("quic") {
+            ctx = ctx.with_sniff(None, None);
+        }
+        self.route_udp(ctx, dest).await
+    }
+
+    async fn route_udp(&self, ctx: Context, dest: Address) -> Result<UdpOutboundRoute, ProxyError> {
+        let mut ctx = ctx;
+        ctx.set_target(dest.clone(), blackwire_common::Network::Udp);
         let dest = self.restore_fakeip_destination(&dest).into_owned();
+        ctx.set_target(dest.clone(), blackwire_common::Network::Udp);
 
         let t_route = Instant::now();
         let route = self
-            .pick_route_xray(
-                &ctx.inbound_tag,
-                &dest,
-                blackwire_common::Network::Udp,
-                ctx.user.as_deref(),
-                ctx.sniffed_protocol.as_deref(),
-                ctx.sniffed_domain.as_deref(),
-            )
+            .pick_route_xray(&ctx, &dest, blackwire_common::Network::Udp)
             .await?;
         record_route(&ctx.inbound_tag, t_route.elapsed());
 
@@ -869,27 +991,28 @@ impl DefaultDispatcher {
             .get(route.outbound_tag.as_ref())
             .ok_or_else(|| {
                 ProxyError::Protocol(format!("outbound '{}' not found", route.outbound_tag))
-            })?;
+            })?
+            .clone();
 
-        let t_connect = Instant::now();
-        let result = tokio::time::timeout(
-            OUTBOUND_CONNECT_TIMEOUT,
-            outbound.udp_roundtrip(&ctx, &dest, payload),
-        )
-        .await
-        .map_err(|_| ProxyError::Timeout)
-        .and_then(|result| result)
-        .map_err(|e| {
-            warn!(
-                outbound = %route.outbound_tag,
-                dest = %dest,
-                error = %e,
-                "UDP outbound failed"
-            );
-            e
-        });
-        record_outbound_connect(&ctx.inbound_tag, &route.outbound_tag, t_connect.elapsed());
-        result
+        Ok(UdpOutboundRoute {
+            context: ctx,
+            destination: dest,
+            outbound_tag: route.outbound_tag,
+            handler: outbound,
+        })
+    }
+
+    /// Route one UDP packet through the configured outbound graph.
+    pub async fn dispatch_udp_datagram(
+        &self,
+        ctx: Context,
+        dest: Address,
+        payload: bytes::Bytes,
+    ) -> Result<Option<UdpOutboundResponse>, ProxyError> {
+        self.route_udp_with_payload(ctx, dest, &payload)
+            .await?
+            .roundtrip(payload)
+            .await
     }
 
     async fn connect_outbound_result(
@@ -898,21 +1021,18 @@ impl DefaultDispatcher {
         dest: &Address,
         early_payload: Option<&[u8]>,
     ) -> Result<RoutedOutboundConnectResult, ProxyError> {
+        let mut connection = ctx.clone();
+        connection.set_target(dest.clone(), blackwire_common::Network::Tcp);
         let dest = self.restore_fakeip_destination(dest);
+        connection.set_target(dest.as_ref().clone(), blackwire_common::Network::Tcp);
+        let ctx = &connection;
 
         let protocol_label = ctx.sniffed_protocol.as_deref().unwrap_or("tcp");
         record_connection_accepted(&ctx.inbound_tag, protocol_label);
 
         let t_route = Instant::now();
         let route = self
-            .pick_route_xray(
-                &ctx.inbound_tag,
-                &dest,
-                blackwire_common::Network::Tcp,
-                ctx.user.as_deref(),
-                ctx.sniffed_protocol.as_deref(),
-                ctx.sniffed_domain.as_deref(),
-            )
+            .pick_route_xray(ctx, &dest, blackwire_common::Network::Tcp)
             .await?;
         record_route(&ctx.inbound_tag, t_route.elapsed());
 
@@ -965,13 +1085,11 @@ impl DefaultDispatcher {
     /// Xray routing: https://xtls.github.io/en/config/routing.html#domainstrategy
     async fn pick_route_xray(
         &self,
-        inbound_tag: &str,
+        connection: &Context,
         dest: &Address,
         network: blackwire_common::Network,
-        user: Option<&str>,
-        sniffed_protocol: Option<&str>,
-        sniffed_domain: Option<&str>,
     ) -> Result<crate::router::Route, ProxyError> {
+        let inbound_tag = &connection.inbound_tag;
         let strategy = normalize_routing_domain_strategy(self.router.domain_strategy().as_deref());
 
         if strategy == RoutingDomainStrategy::IpOnDemand
@@ -980,13 +1098,8 @@ impl DefaultDispatcher {
         {
             if let Some(ips) = self.resolve_domain_ips(dest, inbound_tag).await {
                 for ip_dest in &ips {
-                    let ctx = Self::routing_ctx(
-                        ip_dest,
-                        network,
-                        inbound_tag,
-                        user,
-                        sniffed_protocol,
-                        sniffed_domain,
+                    let ctx = crate::router::RoutingContext::from_connection(
+                        connection, ip_dest, network,
                     );
                     let (route, matched) = self.router.pick_route_match(&ctx);
                     if matched {
@@ -1016,14 +1129,7 @@ impl DefaultDispatcher {
             None
         };
 
-        let ctx = Self::routing_ctx(
-            dest,
-            network,
-            inbound_tag,
-            user,
-            sniffed_protocol,
-            sniffed_domain,
-        );
+        let ctx = crate::router::RoutingContext::from_connection(connection, dest, network);
         let (route, matched) = self.router.pick_route_match(&ctx);
         if matched || strategy == RoutingDomainStrategy::AsIs {
             if let Some(h) = prefetch {
@@ -1042,13 +1148,8 @@ impl DefaultDispatcher {
                 };
                 if let Some(ips) = ips {
                     for ip_dest in &ips {
-                        let ctx = Self::routing_ctx(
-                            ip_dest,
-                            network,
-                            inbound_tag,
-                            user,
-                            sniffed_protocol,
-                            sniffed_domain,
+                        let ctx = crate::router::RoutingContext::from_connection(
+                            connection, ip_dest, network,
                         );
                         let (route, matched) = self.router.pick_route_match(&ctx);
                         if matched {
@@ -1077,72 +1178,29 @@ impl DefaultDispatcher {
         let name = name.clone();
         let port = *port;
         Some(tokio::spawn(async move {
-            let domain = name.as_str();
-            // Inline version of resolve_domain_ips without borrowing self.
-            let mut ips: SmallVec<[Address; 4]> = SmallVec::new();
-            let resolved = tokio::time::timeout(ROUTING_DNS_TIMEOUT, dns.resolve(domain)).await;
-            match resolved {
-                Ok(Ok(addrs)) => {
-                    for ip in addrs {
-                        ips.push(match ip {
-                            std::net::IpAddr::V4(v4) => Address::Ipv4(v4, port),
-                            std::net::IpAddr::V6(v6) => Address::Ipv6(v6, port),
-                        });
-                    }
+            use crate::dns::{DestinationResolver, LookupPurpose};
+            match DestinationResolver::new(Some(&dns))
+                .resolve_domain(&name, LookupPurpose::Prefetch)
+                .await
+            {
+                Ok(ips) if !ips.is_empty() => {
+                    record_dns_prefetch("hit");
+                    Some(
+                        ips.into_iter()
+                            .map(|ip| routing_ip_address(ip, port))
+                            .collect(),
+                    )
                 }
-                Err(_) => {
+                Err(ProxyError::Timeout) => {
                     record_dns_prefetch("timeout");
-                    return None;
+                    None
                 }
-                Ok(Err(_)) => {}
-            }
-            if ips.is_empty() {
-                let lookup = tokio::time::timeout(
-                    ROUTING_DNS_TIMEOUT,
-                    tokio::net::lookup_host((domain, port)),
-                );
-                match lookup.await {
-                    Ok(Ok(addrs)) => {
-                        for addr in addrs {
-                            ips.push(match addr {
-                                std::net::SocketAddr::V4(v4) => Address::Ipv4(*v4.ip(), port),
-                                std::net::SocketAddr::V6(v6) => Address::Ipv6(*v6.ip(), port),
-                            });
-                        }
-                    }
-                    Err(_) => {
-                        record_dns_prefetch("timeout");
-                        return None;
-                    }
-                    Ok(Err(_)) => {}
+                _ => {
+                    record_dns_prefetch("miss");
+                    None
                 }
-            }
-            if ips.is_empty() {
-                record_dns_prefetch("miss");
-                None
-            } else {
-                record_dns_prefetch("hit");
-                Some(ips)
             }
         }))
-    }
-
-    fn routing_ctx<'a>(
-        dest: &'a Address,
-        network: blackwire_common::Network,
-        inbound_tag: &'a str,
-        user: Option<&'a str>,
-        sniffed_protocol: Option<&'a str>,
-        sniffed_domain: Option<&'a str>,
-    ) -> crate::router::RoutingContext<'a> {
-        crate::router::RoutingContext {
-            dest,
-            network,
-            inbound_tag,
-            user,
-            sniffed_protocol,
-            sniffed_domain,
-        }
     }
 
     async fn resolve_domain_ips(
@@ -1150,41 +1208,22 @@ impl DefaultDispatcher {
         dest: &Address,
         inbound_tag: &str,
     ) -> Option<SmallVec<[Address; 4]>> {
+        use crate::dns::{DestinationResolver, LookupPurpose};
         let Address::Domain(name, port) = dest else {
             return None;
         };
         let t_dns = Instant::now();
-        let mut ips: SmallVec<[Address; 4]> = SmallVec::new();
-        if let Some(dns) = &self.dns {
-            let resolved = tokio::time::timeout(ROUTING_DNS_TIMEOUT, dns.resolve(name)).await;
-            if let Ok(Ok(addrs)) = resolved {
-                for ip in addrs {
-                    ips.push(match ip {
-                        std::net::IpAddr::V4(v4) => Address::Ipv4(v4, *port),
-                        std::net::IpAddr::V6(v6) => Address::Ipv6(v6, *port),
-                    });
-                }
-            }
-        }
-        if ips.is_empty() {
-            let lookup = tokio::time::timeout(
-                ROUTING_DNS_TIMEOUT,
-                tokio::net::lookup_host((name.as_str(), *port)),
-            );
-            if let Ok(Ok(addrs)) = lookup.await {
-                for addr in addrs {
-                    ips.push(match addr {
-                        std::net::SocketAddr::V4(v4) => Address::Ipv4(*v4.ip(), *port),
-                        std::net::SocketAddr::V6(v6) => Address::Ipv6(*v6.ip(), *port),
-                    });
-                }
-            }
-        }
+        let resolved = DestinationResolver::new(self.dns.as_deref())
+            .resolve_domain(name, LookupPurpose::Routing)
+            .await;
         record_dns(inbound_tag, t_dns.elapsed());
-        if ips.is_empty() {
-            None
-        } else {
-            Some(ips)
+        match resolved {
+            Ok(ips) if !ips.is_empty() => Some(
+                ips.into_iter()
+                    .map(|ip| routing_ip_address(ip, *port))
+                    .collect(),
+            ),
+            _ => None,
         }
     }
 
@@ -1203,6 +1242,13 @@ impl DefaultDispatcher {
             }
             _ => Cow::Borrowed(dest),
         }
+    }
+}
+
+fn routing_ip_address(ip: std::net::IpAddr, port: u16) -> Address {
+    match ip {
+        std::net::IpAddr::V4(ip) => Address::Ipv4(ip, port),
+        std::net::IpAddr::V6(ip) => Address::Ipv6(ip, port),
     }
 }
 
@@ -1314,10 +1360,13 @@ mod tests {
 
             async fn udp_roundtrip(
                 &self,
-                _ctx: &Context,
+                ctx: &Context,
                 dest: &Address,
                 payload: bytes::Bytes,
             ) -> Result<Option<UdpOutboundResponse>, ProxyError> {
+                assert_eq!(ctx.network, Some(blackwire_common::Network::Udp));
+                assert_eq!(ctx.destination.as_ref(), Some(dest));
+                assert_eq!(ctx.original_destination.as_ref(), Some(dest));
                 *self.captured.lock().unwrap() = Some((dest.clone(), payload));
                 Ok(Some(UdpOutboundResponse {
                     source: dest.clone(),
@@ -1366,19 +1415,33 @@ mod tests {
 
             async fn connect(
                 &self,
-                _ctx: &Context,
+                ctx: &Context,
                 dest: &Address,
             ) -> Result<BoxedStream, ProxyError> {
+                assert_eq!(ctx.network, Some(blackwire_common::Network::Tcp));
+                assert_eq!(ctx.destination.as_ref(), Some(dest));
+                assert_eq!(
+                    ctx.original_destination,
+                    Some(Address::Ipv4("8.8.8.8".parse().unwrap(), 80))
+                );
+                assert_eq!(ctx.sniffed_domain.as_deref(), Some("example.com"));
                 *self.captured.lock().unwrap() = Some(dest.clone());
                 Err(ProxyError::Transport("stop after capture".into()))
             }
 
             async fn connect_with_early_payload(
                 &self,
-                _ctx: &Context,
+                ctx: &Context,
                 dest: &Address,
                 _early_payload: Option<&[u8]>,
             ) -> Result<crate::features::OutboundConnectResult, ProxyError> {
+                assert_eq!(ctx.network, Some(blackwire_common::Network::Tcp));
+                assert_eq!(ctx.destination.as_ref(), Some(dest));
+                assert_eq!(
+                    ctx.original_destination,
+                    Some(Address::Ipv4("8.8.8.8".parse().unwrap(), 80))
+                );
+                assert_eq!(ctx.sniffed_domain.as_deref(), Some("example.com"));
                 *self.captured.lock().unwrap() = Some(dest.clone());
                 Err(ProxyError::Transport("stop after capture".into()))
             }
@@ -1605,11 +1668,59 @@ mod tests {
             .unwrap(),
         );
         let fake = dns.resolve_fake("example.com").unwrap();
-        let dispatcher = DefaultDispatcher::new_with_dns(
-            Arc::new(StaticRouter),
-            std::collections::HashMap::new(),
-            dns,
-        );
+        struct FakeIpOutbound {
+            original: Address,
+        }
+        impl FakeIpOutbound {
+            fn verify(&self, ctx: &Context, dest: &Address, network: blackwire_common::Network) {
+                assert_eq!(ctx.original_destination.as_ref(), Some(&self.original));
+                assert_eq!(ctx.destination.as_ref(), Some(dest));
+                assert_eq!(*dest, Address::Domain("example.com".into(), 443));
+                assert_eq!(ctx.network, Some(network));
+            }
+        }
+        #[async_trait]
+        impl OutboundHandler for FakeIpOutbound {
+            fn tag(&self) -> &str {
+                "unused"
+            }
+            async fn connect(
+                &self,
+                ctx: &Context,
+                dest: &Address,
+            ) -> Result<BoxedStream, ProxyError> {
+                self.verify(ctx, dest, blackwire_common::Network::Tcp);
+                Err(ProxyError::Transport("capture complete".into()))
+            }
+            async fn udp_roundtrip(
+                &self,
+                ctx: &Context,
+                dest: &Address,
+                _payload: bytes::Bytes,
+            ) -> Result<Option<UdpOutboundResponse>, ProxyError> {
+                self.verify(ctx, dest, blackwire_common::Network::Udp);
+                Ok(None)
+            }
+        }
+        struct FakeIpRouter;
+        impl Router for FakeIpRouter {
+            fn pick_route_match(&self, ctx: &RoutingContext<'_>) -> (Route, bool) {
+                assert_eq!(*ctx.dest, Address::Domain("example.com".into(), 443));
+                (
+                    Route {
+                        outbound_tag: Arc::from("unused"),
+                    },
+                    true,
+                )
+            }
+        }
+        let outbounds = HashMap::from([(
+            "unused".into(),
+            Arc::new(FakeIpOutbound {
+                original: Address::Ipv4(fake, 443),
+            }) as Arc<dyn OutboundHandler>,
+        )]);
+        let dispatcher = DefaultDispatcher::new_with_dns(Arc::new(FakeIpRouter), outbounds, dns);
 
         let fake_addr = Address::Ipv4(fake, 443);
         let restored = dispatcher.restore_fakeip_destination(&fake_addr);
@@ -1617,6 +1728,14 @@ mod tests {
             restored.into_owned(),
             Address::Domain("example.com".into(), 443)
         );
+        let ctx = Context::new("tun-in", "127.0.0.1:1234".parse().unwrap());
+        assert!(dispatcher.connect_outbound(&ctx, &fake_addr).await.is_err());
+        // The borrowed connect API enriches only its outbound copy.
+        assert!(ctx.destination.is_none());
+        dispatcher
+            .dispatch_udp_datagram(ctx, fake_addr, bytes::Bytes::new())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

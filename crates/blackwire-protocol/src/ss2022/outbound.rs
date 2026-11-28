@@ -35,7 +35,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::debug;
 
 use blackwire_app::context::Context;
-use blackwire_app::features::{OutboundConnectResult, OutboundHandler};
+use blackwire_app::features::{OutboundConnectResult, OutboundHandler, UdpOutboundSession};
 use blackwire_common::{tcp_connect, Address, BoxedStream, ProxyError};
 
 use super::variable_header::build_request_variable_header;
@@ -70,6 +70,16 @@ impl Ss2022Outbound {
 impl OutboundHandler for Ss2022Outbound {
     fn tag(&self) -> &str {
         &self.tag
+    }
+
+    async fn open_udp_session(
+        &self,
+        _ctx: &Context,
+        dest: &Address,
+    ) -> Result<Option<Arc<dyn UdpOutboundSession>>, ProxyError> {
+        super::open_ss2022_udp_session(self.server, &self.psk, dest)
+            .await
+            .map(Some)
     }
 
     async fn connect(&self, _ctx: &Context, dest: &Address) -> Result<BoxedStream, ProxyError> {

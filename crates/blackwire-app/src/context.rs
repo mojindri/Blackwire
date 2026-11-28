@@ -9,8 +9,21 @@
 //!   - Routing (rules can match on inbound tag, user name, etc.)
 //!   - Statistics (per-user byte counts, per-inbound connection counts)
 
+use blackwire_common::{Address, Network};
+
 use std::net::SocketAddr;
 use std::sync::Arc;
+
+/// Optional identity supplied by a platform inbound. Collection and identity-based
+/// routing are separate concerns; absent values mean unknown, not a wildcard identity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlatformIdentity {
+    pub process_id: Option<u32>,
+    pub process_name: Option<Arc<str>>,
+    pub user_id: Option<u32>,
+    pub package_name: Option<Arc<str>>,
+    pub interface_name: Option<Arc<str>>,
+}
 
 /// Metadata about a single proxy connection.
 ///
@@ -21,6 +34,19 @@ pub struct Context {
     /// The IP address and port the client connected from.
     /// Used in logs and for IP-based routing rules.
     pub source: Option<SocketAddr>,
+
+    /// Destination supplied by the inbound, before sniffing or FakeIP restoration.
+    pub original_destination: Option<Address>,
+
+    /// Effective destination after explicit dispatch rewrites. DNS routing probes
+    /// do not change this value.
+    pub destination: Option<Address>,
+
+    /// Inner proxied network (a TCP stream over QUIC is still TCP).
+    pub network: Option<Network>,
+
+    /// Identity supplied by the platform, when available.
+    pub platform: PlatformIdentity,
 
     /// The tag of the inbound that accepted this connection.
     /// Used in routing rules like "only apply rule X to connections from the SOCKS inbound".
@@ -54,11 +80,16 @@ impl Context {
         Self {
             source: Some(source),
             inbound_tag: inbound_tag.into(),
-            user: None,
-            sniffed_protocol: None,
-            sniffed_domain: None,
-            vision_flow: false,
+            ..Self::default()
         }
+    }
+
+    /// Record the effective target, preserving the inbound's first destination.
+    pub fn set_target(&mut self, destination: Address, network: Network) {
+        self.original_destination
+            .get_or_insert_with(|| destination.clone());
+        self.destination = Some(destination);
+        self.network = Some(network);
     }
 
     /// Mark XTLS Vision flow for relay optimizations.
@@ -78,5 +109,36 @@ impl Context {
         self.sniffed_protocol = protocol;
         self.sniffed_domain = domain;
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::router::RoutingContext;
+
+    #[test]
+    fn routing_probe_preserves_original_target_and_identity() {
+        let original = Address::Ipv4("198.18.0.1".parse().unwrap(), 443);
+        let effective = Address::Domain("example.com".into(), 443);
+        let resolved = Address::Ipv4("192.0.2.1".parse().unwrap(), 443);
+        let mut connection = Context::new("tun-in", "127.0.0.1:1234".parse().unwrap())
+            .with_user("alice")
+            .with_sniff(Some("tls".into()), Some("example.com".into()));
+        connection.platform.process_id = Some(42);
+        connection.platform.interface_name = Some(Arc::from("utun0"));
+        connection.set_target(original.clone(), Network::Tcp);
+        connection.set_target(effective.clone(), Network::Tcp);
+        let probe = RoutingContext::from_connection(&connection, &resolved, Network::Tcp);
+        assert_eq!(probe.dest, &resolved);
+        assert_eq!(probe.network, Network::Tcp);
+        assert_eq!(probe.inbound_tag, "tun-in");
+        assert_eq!(probe.user, Some("alice"));
+        assert_eq!(probe.sniffed_protocol, Some("tls"));
+        assert_eq!(probe.sniffed_domain, Some("example.com"));
+        assert_eq!(connection.destination, Some(effective));
+        assert_eq!(connection.original_destination, Some(original));
+        assert_eq!(connection.platform.process_id, Some(42));
+        assert_eq!(connection.platform.interface_name.as_deref(), Some("utun0"));
     }
 }

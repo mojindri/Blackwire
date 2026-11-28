@@ -42,7 +42,10 @@ pub mod mux;
 pub mod outbound;
 pub mod registry;
 pub mod udp;
+pub mod udp_session;
+pub use udp_session::open_vless_udp_session;
 pub mod vision;
+mod xudp_session;
 
 pub use inbound::VlessInbound;
 pub use outbound::{

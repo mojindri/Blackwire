@@ -1,0 +1,11 @@
+{
+  "mysql": "mysql  Ver 8.4.13 for Linux on aarch64 (MySQL Community Server - GPL)",
+  "image_repo_digests": [
+    "mysql@sha256:a0225d1ea6631c8bc2385dc4c2faba17bbf1834ecf369e1659a9a382bd8d5dd7"
+  ],
+  "test": "mysql_socket_and_tls_profile_upgrade_save_fork_reset_and_delete",
+  "result": "passed",
+  "schema_version": 20,
+  "isolated_container": true,
+  "removed_after_test": true
+}

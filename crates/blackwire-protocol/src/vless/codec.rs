@@ -26,7 +26,7 @@
 //! ```
 //!
 //! The response header is minimal — version byte, then addons length (usually 0),
-//! then raw bytes. There is no per-chunk framing in the payload.
+//! then command-specific payload: raw bytes for TCP, length-prefixed packets for UDP.
 //!
 //! # Source
 //!
@@ -343,7 +343,7 @@ pub fn encode_request(
     Ok(buf.freeze())
 }
 
-/// Encode port + address for a VLESS UDP packet (Xray `EncodeUDPPacket` address section).
+/// Encode port + address for VLESS request and Mux.Cool metadata.
 pub fn encode_address_port(dest: &Address) -> Result<BytesMut, ProxyError> {
     let mut buf = BytesMut::with_capacity(64);
     buf.put_u16(dest.port());

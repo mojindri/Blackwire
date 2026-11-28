@@ -1,0 +1,25 @@
+run,policy,profile,received,sent,recovery_round_received,recovery_failures,post_loss_recovery_failures,post_loss_recovery_sent,survivor_ok,exit,drops,confirmed_downstream_drops,matched,unmatched,eligible,declared,unobserved,detect_p50_ms,detect_p95_ms,time_only,packet_only,both
+stock-stopped,stock,delay-only,256,256,"[32, 32, 32, 32]",0,0,0,True,0,{},0,0,0,0,0,0,,,0,0,0
+stock-stopped,stock,reorder-only,256,256,"[32, 32, 32, 32]",0,0,0,True,0,{},0,0,0,0,0,0,,,0,0,0
+stock-stopped,stock,delay-jitter,110,256,"[9, 0, 0, 0]",119,0,0,False,1,{},0,0,0,0,0,0,,,0,0,0
+stock-stopped,stock,delay-jitter-loss,90,256,"[9, 0, 0, 0]",119,0,0,False,1,"{'measured_down': 17, 'measured_up': 16}",17,17,0,10,9,1,56.57,63.696,7,2,0
+modified-stopped,modified,delay-only,256,256,"[32, 32, 32, 32]",0,0,0,True,0,{},0,0,0,0,0,0,,,0,0,0
+modified-stopped,modified,reorder-only,256,256,"[32, 32, 32, 32]",0,0,0,True,0,{},0,0,0,0,0,0,,,0,0,0
+modified-stopped,modified,delay-jitter,256,256,"[32, 32, 32, 32]",0,0,0,True,0,{},0,0,0,0,0,0,,,0,0,0
+modified-stopped,modified,delay-jitter-loss,148,256,"[32, 32, 32, 32]",0,0,0,True,0,"{'measured_down': 26, 'measured_up': 21}",26,26,0,13,13,0,81.623,129.585,4,9,0
+stock-sustained,stock,delay-only,256,256,"[32, 32, 32, 32]",0,0,0,True,0,{},0,0,0,0,0,0,,,0,0,0
+stock-sustained,stock,reorder-only,256,256,"[32, 32, 32, 32]",0,0,0,True,0,{},0,0,0,0,0,0,,,0,0,0
+stock-sustained,stock,delay-jitter,120,256,"[8, 0, 0, 0]",120,0,0,False,1,{},0,0,0,0,0,0,,,0,0,0
+stock-sustained,stock,delay-jitter-loss,96,256,"[12, 0, 0, 0]",116,32,32,False,1,"{'measured_down': 18, 'measured_up': 17, 'recovery_up': 11, 'recovery_down': 12}",30,30,0,16,16,0,60.576,105.149,12,1,3
+modified-sustained,modified,delay-only,256,256,"[32, 32, 32, 32]",0,0,0,True,0,{},0,0,0,0,0,0,,,0,0,0
+modified-sustained,modified,reorder-only,256,256,"[32, 32, 32, 32]",0,0,0,True,0,{},0,0,0,0,0,0,,,0,0,0
+modified-sustained,modified,delay-jitter,254,256,"[32, 32, 32, 32]",0,0,0,True,1,{},0,0,0,0,0,0,,,0,0,0
+modified-sustained,modified,delay-jitter-loss,159,256,"[26, 26, 22, 24]",30,0,32,True,1,"{'measured_down': 28, 'measured_up': 24, 'recovery_down': 15, 'recovery_up': 10}",43,43,0,20,19,1,91.973,106.446,6,11,2
+stock-sustained-repeat,stock,delay-only,256,256,"[32, 32, 32, 32]",0,0,0,True,0,{},0,0,0,0,0,0,,,0,0,0
+stock-sustained-repeat,stock,reorder-only,256,256,"[32, 32, 32, 32]",0,0,0,True,0,{},0,0,0,0,0,0,,,0,0,0
+stock-sustained-repeat,stock,delay-jitter,111,256,"[10, 0, 0, 0]",118,0,0,False,1,{},0,0,0,0,0,0,,,0,0,0
+stock-sustained-repeat,stock,delay-jitter-loss,98,256,"[9, 0, 0, 0]",119,32,32,False,1,"{'measured_down': 18, 'measured_up': 16, 'recovery_up': 12, 'recovery_down': 11}",29,29,0,14,12,2,58.245,116.015,7,1,4
+modified-sustained-repeat,modified,delay-only,256,256,"[32, 32, 32, 32]",0,0,0,True,0,{},0,0,0,0,0,0,,,0,0,0
+modified-sustained-repeat,modified,reorder-only,256,256,"[32, 32, 32, 32]",0,0,0,True,0,{},0,0,0,0,0,0,,,0,0,0
+modified-sustained-repeat,modified,delay-jitter,256,256,"[32, 32, 32, 32]",0,0,0,True,0,{},0,0,0,0,0,0,,,0,0,0
+modified-sustained-repeat,modified,delay-jitter-loss,126,256,"[24, 25, 26, 26]",27,0,32,True,1,"{'measured_down': 22, 'measured_up': 19, 'recovery_down': 15, 'recovery_up': 11}",37,37,0,27,27,0,91.738,106.256,9,16,2

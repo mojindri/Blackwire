@@ -508,7 +508,7 @@ pub(super) fn encrypt_app_record_padded(
 
 /// Read one complete TLS record from the stream.
 /// Returns `(record_type, body)` where `body` does NOT include the 5-byte header.
-async fn read_record(tcp: &mut TcpStream) -> Result<([u8; 5], Vec<u8>), ProxyError> {
+async fn read_record<S: AsyncRead + Unpin>(tcp: &mut S) -> Result<([u8; 5], Vec<u8>), ProxyError> {
     let mut header = [0u8; 5];
     tcp.read_exact(&mut header).await?;
     let body_len = u16::from_be_bytes([header[3], header[4]]) as usize;
@@ -787,8 +787,8 @@ pub(super) fn split_handshake_messages(data: &[u8]) -> Vec<(u8, &[u8])> {
 ///   placed in the `key_share` extension of the ClientHello.
 ///
 /// On success returns a [`Tls13Stream`] ready for application-data I/O.
-pub(crate) async fn complete_tls13_handshake(
-    tcp: &mut TcpStream,
+pub(crate) async fn complete_tls13_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    tcp: &mut S,
     client_hello_hs_body: &[u8],
     client_x25519_secret: &StaticSecret,
     client_p256_secret: Option<&P256EphemeralSecret>,

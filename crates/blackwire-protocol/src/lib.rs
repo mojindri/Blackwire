@@ -17,6 +17,7 @@ pub mod socks;
 pub mod socks5_udp;
 pub mod ss2022;
 pub mod trojan;
+mod udp_relay;
 pub mod vless;
 pub mod vmess;
 

@@ -1,6 +1,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
+use blackwire_app::dns::listener::DnsListener;
 use blackwire_client::{ClientConfig, ProtectedEgressGuard};
 use blackwire_core::Instance;
 use blackwire_transport::{create_tun, ensure_tun_runtime_supported, TunRuntime};
@@ -40,29 +41,50 @@ async fn main() -> Result<()> {
 
     ensure_tun_runtime_supported()?;
     let _egress = ProtectedEgressGuard::apply(&tun)?;
+    let tun_inbound_tag = proxy
+        .inbounds
+        .iter()
+        .find(|inbound| {
+            inbound.protocol == blackwire_config::schema::Protocol::Socks
+                && inbound.port == tun.redirect_port
+                && inbound.listen.is_loopback()
+        })
+        .context("TUN SOCKS inbound missing")?
+        .tag
+        .clone();
     let instance = Instance::from_config(Arc::new(proxy))
         .await
         .context("starting local proxy runtime")?;
+    let dns = instance
+        .dns_module()
+        .context("client DNS module was not initialized")?
+        .clone();
+    let mut dns_listener = DnsListener::bind_loopback(dns, tun.dns_port)
+        .await
+        .context("binding intercepted DNS listener")?;
     let device =
         create_tun(&tun).context("creating TUN device; elevated privileges are required")?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mut tun_task = tokio::spawn(TunRuntime::new(tun).run(device, shutdown_rx));
+    let runtime = TunRuntime::new(tun).with_udp_dispatcher(instance.dispatcher(), tun_inbound_tag);
+    let mut tun_task = tokio::spawn(runtime.run(device, shutdown_rx));
     info!("Blackwire client started");
 
-    tokio::select! {
+    let result = tokio::select! {
         signal = tokio::signal::ctrl_c() => {
-            signal.context("waiting for shutdown signal")?;
             info!("shutdown signal received");
+            signal.context("waiting for shutdown signal")
         }
         result = &mut tun_task => {
-            drop(instance);
             return match result {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(error)) => Err(error).context("TUN runtime failed"),
                 Err(error) => Err(error).context("TUN runtime task failed"),
             };
         }
-    }
+        result = dns_listener.wait() => {
+            result.map_err(anyhow::Error::from).context("intercepted DNS listener stopped")
+        }
+    };
 
     let _ = shutdown_tx.send(true);
     match tokio::time::timeout(std::time::Duration::from_secs(5), &mut tun_task).await {
@@ -75,6 +97,7 @@ async fn main() -> Result<()> {
             let _ = tun_task.await;
         }
     }
+    drop(dns_listener);
     drop(instance);
-    Ok(())
+    result
 }

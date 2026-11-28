@@ -11,6 +11,9 @@ default = []
 experimental-fec = []
 
 [dependencies]
+aws-lc-rs.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
 blackwire-common          = { path = "../blackwire-common" }
 blackwire-config          = { path = "../blackwire-config" }
 blackwire-connmgr         = { path = "../blackwire-connmgr" }
@@ -29,6 +32,7 @@ blake3.workspace           = true
 regex.workspace            = true
 aho-corasick.workspace     = true
 hickory-resolver.workspace = true
+url.workspace              = true
 thiserror.workspace        = true
 tracing.workspace          = true
 anyhow.workspace           = true

@@ -41,9 +41,9 @@ use blackwire_common::{
 };
 
 use super::codec::{decode_request, encode_response, Command};
-use super::mux::{is_mux_request, relay_mux_cool};
+use super::mux::{is_mux_request, relay_mux_cool_with_dns};
 use super::registry::VlessUserRegistry;
-use super::udp::relay_vless_udp;
+use super::udp::relay_vless_udp_session;
 use super::vision::wrap_vision_inbound_stream;
 
 /// The VLESS inbound handler.
@@ -189,15 +189,37 @@ impl InboundHandler for VlessInbound {
                             None
                         };
 
+                        if req.command == Command::Udp && !req.flow.is_empty() {
+                            return Err(ProxyError::Protocol(
+                                "ordinary VLESS UDP requires empty flow".into(),
+                            ));
+                        }
+
                         // Send the VLESS response header to the client.
                         let resp = encode_response();
                         stream.write_all(&resp).await?;
                         stream.flush().await?;
 
                         if req.command == Command::Udp {
-                            return relay_vless_udp(
+                            let ctx = Context::new(self.tag.clone(), source)
+                                .with_user(user.email.clone());
+                            let route = dispatcher
+                                .prepare_udp_route(ctx, req.dest.clone())
+                                .await?
+                                .ok_or_else(|| {
+                                    ProxyError::Protocol(
+                                        "VLESS UDP dispatcher does not support session routing"
+                                            .into(),
+                                    )
+                                })?;
+                            let session = route.open_session().await?.ok_or_else(|| {
+                                ProxyError::Protocol(
+                                    "selected outbound does not support VLESS UDP".into(),
+                                )
+                            })?;
+                            return relay_vless_udp_session(
                                 stream,
-                                self.dns.clone(),
+                                session,
                                 self.tag.clone(),
                                 Some(user.email.clone()),
                             )
@@ -222,7 +244,13 @@ impl InboundHandler for VlessInbound {
                                 source = %source,
                                 "VLESS Mux.Cool — demux sub-connections"
                             );
-                            return relay_mux_cool(relay_stream, ctx, dispatcher).await;
+                            return relay_mux_cool_with_dns(
+                                relay_stream,
+                                ctx,
+                                dispatcher,
+                                self.dns.clone(),
+                            )
+                            .await;
                         }
 
                         dispatcher.dispatch(ctx, req.dest, relay_stream).await

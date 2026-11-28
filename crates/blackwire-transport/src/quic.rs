@@ -30,6 +30,11 @@ use rustls::RootCertStore;
 use socket2::{Domain, Protocol as SocketProtocol, Socket, Type};
 
 const DEFAULT_MAX_CONCURRENT_BIDI_STREAMS: u32 = 1024;
+
+// Leave room for QUIC's packet header, AEAD tag and DATAGRAM framing within
+// its 1200-byte minimum path MTU. Queued PMTU-sized frames can be discarded
+// by Quinn when black-hole detection lowers the MTU before transmission.
+pub(crate) const STABLE_UDP_DATAGRAM_LIMIT: usize = 1100;
 const DEFAULT_MAX_CONCURRENT_UNI_STREAMS: u32 = 64;
 const HYSTERIA2_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const HYSTERIA2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -407,6 +412,8 @@ fn endpoint_client_with_socket(
     socket_config: QuicSocketConfig,
 ) -> Result<Endpoint> {
     let socket = tuned_udp_socket(addr, socket_config)?;
+    blackwire_common::protect_std_udp_socket(&socket)
+        .context("protecting outbound QUIC UDP socket")?;
     let runtime = default_runtime().ok_or_else(|| anyhow::anyhow!("no async runtime found"))?;
     Endpoint::new(EndpointConfig::default(), None, socket, runtime)
         .context("constructing Quinn client endpoint from tuned UDP socket")

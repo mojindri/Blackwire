@@ -1,0 +1,189 @@
+{
+  "checks": [
+    "eight full-size initial TUIC routes",
+    "all retained and replacement flows recover full-size after loss"
+  ],
+  "phases": [
+    {
+      "name": "replacement",
+      "start_ns": 1791757082307388000,
+      "end_ns": 1791757084187431000,
+      "peer_receipt_ns": 1791757082333463000,
+      "activation_observed_ns": 1791757083596710000,
+      "state": {
+        "desired": 34,
+        "active": 34,
+        "status": "active",
+        "error": ""
+      },
+      "held_reply_bytes": 4096,
+      "held_reply_received": true,
+      "old_peer_source": [
+        "127.0.0.1",
+        51939
+      ],
+      "new_peer_source": [
+        "127.0.0.1",
+        58713
+      ],
+      "drops": 0
+    },
+    {
+      "name": "bind-failure",
+      "start_ns": 1791757084187448000,
+      "end_ns": 1791757085295958000,
+      "peer_receipt_ns": 1791757084321803000,
+      "activation_observed_ns": 1791757084712742000,
+      "state": {
+        "desired": 35,
+        "active": 34,
+        "status": "failed",
+        "error": "binding inbound listener 'vless'"
+      },
+      "held_reply_bytes": 4096,
+      "held_reply_received": true,
+      "old_peer_source": [
+        "127.0.0.1",
+        51939
+      ],
+      "new_peer_source": [
+        "127.0.0.1",
+        61475
+      ],
+      "drops": 0
+    },
+    {
+      "name": "service-failure",
+      "start_ns": 1791757085295999000,
+      "end_ns": 1791757086052960000,
+      "peer_receipt_ns": 1791757085324106000,
+      "activation_observed_ns": 1791757085712073000,
+      "state": {
+        "desired": 36,
+        "active": 34,
+        "status": "failed",
+        "error": "invalid metrics addr 'invalid-metrics-address': invalid socket address syntax"
+      },
+      "held_reply_bytes": 4096,
+      "held_reply_received": true,
+      "old_peer_source": [
+        "127.0.0.1",
+        51939
+      ],
+      "new_peer_source": [
+        "127.0.0.1",
+        51897
+      ],
+      "drops": 0
+    },
+    {
+      "name": "initial",
+      "start_ns": 1791757086052974000,
+      "end_ns": 1791757087298984000,
+      "peer_receipt_ns": 1791757086083475000,
+      "activation_observed_ns": 1791757086801744000,
+      "state": {
+        "desired": 37,
+        "active": 37,
+        "status": "active",
+        "error": ""
+      },
+      "held_reply_bytes": 4096,
+      "held_reply_received": true,
+      "old_peer_source": [
+        "127.0.0.1",
+        51939
+      ],
+      "new_peer_source": [
+        "127.0.0.1",
+        53062
+      ],
+      "drops": 0
+    }
+  ],
+  "traffic": {
+    "sent": 92,
+    "received": 92,
+    "missed": 0,
+    "unfinished": 0
+  },
+  "fresh_timeouts": [],
+  "held_timeouts": [],
+  "setup_timeouts": [],
+  "fixture": "real CLI + disposable MySQL + unmodified peer",
+  "success": false,
+  "drop_every": 0,
+  "released_peer_upstreams": [
+    [
+      "127.0.0.1",
+      51692
+    ],
+    [
+      "127.0.0.1",
+      51897
+    ],
+    [
+      "127.0.0.1",
+      51939
+    ],
+    [
+      "127.0.0.1",
+      52284
+    ],
+    [
+      "127.0.0.1",
+      53062
+    ],
+    [
+      "127.0.0.1",
+      54219
+    ],
+    [
+      "127.0.0.1",
+      57340
+    ],
+    [
+      "127.0.0.1",
+      57604
+    ],
+    [
+      "127.0.0.1",
+      58713
+    ],
+    [
+      "127.0.0.1",
+      59721
+    ],
+    [
+      "127.0.0.1",
+      61475
+    ]
+  ],
+  "unreleased_peer_upstreams": [
+    [
+      "127.0.0.1",
+      62959
+    ]
+  ],
+  "relay": {
+    "up_packets": 702,
+    "down_packets": 809,
+    "up_dropped": 0,
+    "down_dropped": 0,
+    "queue_dropped": 0,
+    "socket_errors": 0,
+    "admission_dropped": 0,
+    "up_reordered": 227,
+    "down_reordered": 263,
+    "trace_dropped": 0,
+    "upstream_sockets": 4
+  },
+  "cleanup_passed": false,
+  "lifecycle_passed": false,
+  "strict_deadlines_passed": true,
+  "error": "AssertionError('cleanup failures=1, held reply timeouts=[], strict deadlines=True')",
+  "binaries": {
+    "/path/to/user/Blackwire/target/debug/blackwire": "40594ec68dcc1fe450e0d2c179c27c6d05354fcb1a19d4cd87e0aad05caa412d",
+    "/opt/homebrew/Cellar/sing-box/1.13.13/bin/sing-box": "c7c0317f33cf30a253b3efbe206cd9094d35f40242ae029999c3855e49a46bd9"
+  }
+}

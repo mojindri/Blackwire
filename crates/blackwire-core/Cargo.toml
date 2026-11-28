@@ -9,6 +9,10 @@ authors.workspace = true
 [package.metadata.cargo-udeps.ignore]
 normal = ["windows-sys"]
 
+[features]
+default = []
+browser-tls = ["blackwire-transport/browser-tls"]
+
 [dependencies]
 blackwire-common          = { path = "../blackwire-common" }
 blackwire-config          = { path = "../blackwire-config" }
@@ -35,3 +39,11 @@ metrics.workspace     = true
 rand.workspace        = true
 libc.workspace        = true
 windows-sys.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+bytes.workspace = true
+http.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+quinn.workspace = true

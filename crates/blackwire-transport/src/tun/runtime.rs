@@ -1,3 +1,5 @@
+use blackwire_app::dispatcher::Dispatcher;
+use std::sync::Arc;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use std::time::Duration;
 
@@ -63,12 +65,26 @@ const BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(1);
 pub struct TunRuntime {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     config: TunConfig,
+    udp_dispatcher: Option<(Arc<dyn Dispatcher>, Arc<str>)>,
 }
 
 impl TunRuntime {
     /// Create a runtime from immutable TUN settings.
     pub fn new(config: TunConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            udp_dispatcher: None,
+        }
+    }
+
+    /// Use the shared routing and DNS/FakeIP dispatcher for UDP capture.
+    pub fn with_udp_dispatcher(
+        mut self,
+        dispatcher: Arc<dyn Dispatcher>,
+        inbound_tag: impl Into<Arc<str>>,
+    ) -> Self {
+        self.udp_dispatcher = Some((dispatcher, inbound_tag.into()));
+        self
     }
 
     /// Run the packet loop until `shutdown` fires or the TUN device closes.
@@ -135,6 +151,9 @@ impl TunRuntime {
             udp_idle_timeout,
             self.config.udp_max_sessions,
         );
+        if let Some((dispatcher, tag)) = &self.udp_dispatcher {
+            nat = nat.with_dispatcher(dispatcher.clone(), tag.clone());
+        }
         let mut sessions = TunSessionTable::with_max_sessions(self.config.udp_max_sessions);
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let mut tcp = TcpBridgeTable::new(

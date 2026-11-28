@@ -25,8 +25,7 @@ use super::auth::AuthError;
 use super::proto::{auth_response_to_headers, is_auth_request, AuthResponse, STATUS_AUTH_OK};
 use super::tcp;
 use super::udp::{
-    encode_udp_datagram, record_datagram_packet, DatagramLane, Destination, FecDecoder, FecEncoder,
-    UdpDatagram,
+    record_datagram_packet, DatagramLane, Destination, FecDecoder, FecEncoder, UdpDatagram,
 };
 use super::{server_download_pacer, Hysteria2ServerConfig, PacedStream};
 
@@ -39,6 +38,9 @@ const MAX_TCP_STREAMS_PER_CONN: usize = 1024;
 const MAX_UDP_WORKERS_PER_CONN: usize = 256;
 /// Bound on the scheduled-datagram channel; backpressure instead of unbounded growth.
 const SCHEDULED_UDP_CHANNEL_CAP: usize = 1024;
+
+#[path = "udp_relay.rs"]
+mod udp_relay;
 
 static NEXT_HYSTERIA2_CONN_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_HYSTERIA2_STREAM_ID: AtomicU64 = AtomicU64::new(1);
@@ -352,9 +354,9 @@ pub async fn serve_connection(
             stats: Arc::clone(&conn_stats),
         },
     };
-    tokio::spawn(async move {
+    let _udp_owner = UdpSchedulerOwner(tokio::spawn(async move {
         serve_udp_sessions(udp_conn, udp_state, datagram_enabled, fec, datagram_policy).await;
-    });
+    }));
 
     let stream_shutdown = CancellationToken::new();
     let tcp_stream_limiter = Arc::new(Semaphore::new(MAX_TCP_STREAMS_PER_CONN));
@@ -475,6 +477,7 @@ pub async fn serve_connection(
                         user: user.map(Into::into),
                         sniffed_protocol: None,
                         vision_flow: false,
+                        ..Context::default()
                     };
 
                     if let Err(e) = dispatcher.dispatch(ctx, dest, stream).await {
@@ -615,6 +618,15 @@ fn log_quic_close(
     }
 }
 
+// The UDP reader owns the response scheduler even when dispatch workers still
+// retain senders. Canceling or ending the reader releases the scheduler's Quinn handle.
+struct UdpSchedulerOwner(tokio::task::JoinHandle<()>);
+impl Drop for UdpSchedulerOwner {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Relay UDP datagrams for one QUIC connection.
 ///
 /// Loops on `conn.read_datagram()`. Each datagram is decoded, and the
@@ -637,32 +649,37 @@ async fn serve_udp_sessions(
         );
         return;
     }
-    let worker_limiter = Arc::new(Semaphore::new(MAX_UDP_WORKERS_PER_CONN));
     let mut fec_decoder = FecDecoder::new(fec);
+    let mut reassembly = crate::udp_fragment::Reassembler::default();
     let fec_encoder = Arc::new(std::sync::Mutex::new(FecEncoder::new(fec)));
     let (scheduled_tx, scheduled_rx) = mpsc::channel(SCHEDULED_UDP_CHANNEL_CAP);
-    tokio::spawn(send_scheduled_udp_datagrams(
+    let _scheduler = UdpSchedulerOwner(tokio::spawn(send_scheduled_udp_datagrams(
         conn.clone(),
         state.inbound_tag.clone(),
         state.diagnostics.clone(),
         scheduled_rx,
-    ));
+    )));
 
+    let mut sessions = udp_relay::Sessions::new(
+        conn.clone(),
+        state.clone(),
+        fec_encoder,
+        scheduled_tx,
+        datagram_policy,
+        udp_relay::Limits::default(),
+    );
+    let mut timer = tokio::time::interval(Duration::from_secs(1));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let raw: bytes::Bytes = match conn.read_datagram().await {
-            Ok(b) => b,
-            Err(e) => {
-                record_hysteria2_udp_event(&state.inbound_tag, "read_closed");
-                trace!(
-                    conn_id = state.diagnostics.conn_id,
-                    tag = %state.inbound_tag,
-                    error = %e,
-                    "Hysteria2 UDP datagram read loop ended"
-                );
-                break;
+        let raw = tokio::select! {
+            _ = conn.closed() => break,
+            raw = conn.read_datagram() => match raw { Ok(raw) => raw, Err(_) => break },
+            _ = timer.tick() => {
+                sessions.expire(Instant::now());
+                reassembly.expire(Instant::now());
+                continue;
             }
         };
-
         state.diagnostics.stats.inc_udp_rx();
         let datagrams = fec_decoder.decode(raw);
         if datagrams.is_empty() {
@@ -671,141 +688,19 @@ async fn serve_udp_sessions(
             continue;
         }
         for dg in datagrams {
+            let dg = match super::udp::reassemble_udp_datagram(&mut reassembly, dg) {
+                Ok(Some(packet)) => packet,
+                Ok(None) => continue,
+                Err(_) => {
+                    record_hysteria2_udp_event(&state.inbound_tag, "fragment_drop");
+                    continue;
+                }
+            };
             let lane = datagram_policy.lane_for(&dg.dest, dg.data.len());
             record_datagram_packet(lane.class(), "rx");
-            handle_udp_datagram(
-                Arc::clone(&worker_limiter),
-                Arc::clone(&fec_encoder),
-                scheduled_tx.clone(),
-                dg,
-                datagram_policy,
-                state.clone(),
-            )
-            .await;
+            sessions.handle(dg);
         }
     }
-}
-
-async fn handle_udp_datagram(
-    worker_limiter: Arc<Semaphore>,
-    fec_encoder: Arc<std::sync::Mutex<FecEncoder>>,
-    scheduled_tx: mpsc::Sender<ScheduledUdpDatagram>,
-    dg: UdpDatagram,
-    datagram_policy: super::udp::DatagramPolicy,
-    state: Hysteria2UdpServeState,
-) {
-    let session_id = dg.session_id;
-    let packet_id = dg.packet_id;
-    let payload = dg.data;
-    let dest = dg.dest;
-    let tx_lane = datagram_policy.lane_for(&dest, payload.len());
-    let permit = match Arc::clone(&worker_limiter).try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            state.diagnostics.stats.inc_udp_worker_drop();
-            record_hysteria2_udp_event(&state.inbound_tag, "worker_limit_drop");
-            warn!(
-                tag = %state.inbound_tag,
-                max = MAX_UDP_WORKERS_PER_CONN,
-                "Hysteria2 UDP worker limit reached; dropping datagram"
-            );
-            return;
-        }
-    };
-
-    tokio::spawn(async move {
-        let _permit = permit;
-        let address = destination_to_address(&dest);
-        let user_arc = state.user.as_deref().map(Arc::<str>::from);
-        let ctx = Context {
-            sniffed_domain: None,
-            source: None,
-            inbound_tag: Arc::from(state.inbound_tag.clone()),
-            user: user_arc.clone(),
-            sniffed_protocol: None,
-            vision_flow: false,
-        };
-
-        let upload_len = payload.len();
-        wait_for_user_write_budget(
-            user_arc.as_deref(),
-            UserBandwidthDirection::Upload,
-            upload_len,
-        )
-        .await;
-        let response = match state
-            .dispatcher
-            .dispatch_udp_datagram(ctx, address, payload)
-            .await
-        {
-            Ok(response) => response,
-            Err(e) => {
-                warn!(tag = %state.inbound_tag, dest = ?dest, error = %e, "Hysteria2 UDP dispatch failed");
-                record_hysteria2_udp_event(&state.inbound_tag, "dispatch_error");
-                return;
-            }
-        };
-        runtime_stats::record_relay_traffic(
-            &state.inbound_tag,
-            user_arc.as_deref(),
-            upload_len as u64,
-            0,
-        );
-
-        let Some(response) = response else {
-            return;
-        };
-        wait_for_user_write_budget(
-            user_arc.as_deref(),
-            UserBandwidthDirection::Download,
-            response.data.len(),
-        )
-        .await;
-        runtime_stats::record_relay_traffic(
-            &state.inbound_tag,
-            user_arc.as_deref(),
-            0,
-            response.data.len() as u64,
-        );
-
-        let response_dg = UdpDatagram {
-            session_id,
-            packet_id,
-            frag_id: 0,
-            frag_num: 1,
-            dest: address_to_destination(response.source),
-            data: response.data,
-        };
-        let encoded = encode_udp_datagram(&response_dg);
-        let parity = fec_encoder.lock().ok().and_then(|mut encoder| {
-            if matches!(tx_lane, DatagramLane::Priority) {
-                encoder.protect(&response_dg, &encoded)
-            } else {
-                None
-            }
-        });
-        record_datagram_packet(tx_lane.class(), "tx");
-        state.diagnostics.stats.inc_udp_tx();
-        let class = super::udp::packet_class_for(&dest, response_dg.data.len());
-        let flow = super::udp::flow_key_for(&dest, session_id);
-        let mut packet = InnerFlowPacket::new(class, flow, encoded);
-        if let Some(parity) = parity {
-            packet.followups.push(parity);
-        }
-        if scheduled_tx
-            .send(ScheduledUdpDatagram { packet })
-            .await
-            .is_err()
-        {
-            state.diagnostics.stats.inc_udp_schedule_closed();
-            record_hysteria2_udp_event(&state.inbound_tag, "schedule_closed");
-            trace!(
-                conn_id = state.diagnostics.conn_id,
-                tag = %state.inbound_tag,
-                "Hysteria2 UDP: scheduled datagram channel closed"
-            );
-        }
-    });
 }
 
 async fn send_scheduled_udp_datagrams(
@@ -815,12 +710,27 @@ async fn send_scheduled_udp_datagrams(
     mut rx: mpsc::Receiver<ScheduledUdpDatagram>,
 ) {
     let mut scheduler = InnerFlowScheduler::default();
-    while let Some(item) = rx.recv().await {
+    loop {
+        let item = tokio::select! {
+            _ = conn.closed() => break,
+            item = rx.recv() => { let Some(item) = item else { break }; item },
+        };
         scheduler.enqueue(item.packet);
         while let Ok(item) = rx.try_recv() {
             scheduler.enqueue(item.packet);
         }
         while let Some(packet) = scheduler.dequeue() {
+            if packet
+                .cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                record_hysteria2_udp_event(&inbound_tag, "retired_reply_drop");
+                continue;
+            }
+            if conn.close_reason().is_some() {
+                return;
+            }
             record_queue_delay(packet.class, packet.enqueued_at);
             let followups = packet.followups;
             if let Err(e) = conn.send_datagram(packet.payload) {
@@ -939,5 +849,56 @@ async fn handle_h3_auth_request(
             Ok(false)
         }
         Err(AuthError::Protocol(msg)) => Err(anyhow::anyhow!("auth protocol error: {msg}")),
+    }
+}
+
+#[cfg(test)]
+mod scheduler_tests {
+    use super::*;
+    #[tokio::test]
+    async fn scheduler_ends_on_connection_close_or_owner_drop_with_live_senders() {
+        for drop_owner in [false, true] {
+            let (cert, key) = crate::quic::dev_self_signed().unwrap();
+            let endpoint =
+                crate::quic::build_server_endpoint("127.0.0.1:0".parse().unwrap(), &cert, &key)
+                    .unwrap();
+            let client = crate::quic::build_client_endpoint(true).unwrap();
+            let connecting = client
+                .connect(endpoint.local_addr().unwrap(), "localhost")
+                .unwrap();
+            let (client_conn, server_conn) =
+                tokio::join!(connecting, async { endpoint.accept().await.unwrap().await });
+            let client_conn = client_conn.unwrap();
+            let server_conn = server_conn.unwrap();
+            let (tx, rx) = mpsc::channel(1);
+            let task = tokio::spawn(send_scheduled_udp_datagrams(
+                server_conn.clone(),
+                "test".into(),
+                Hysteria2Diagnostics {
+                    conn_id: 0,
+                    stats: Arc::new(Hysteria2ConnectionStats::default()),
+                },
+                rx,
+            ));
+            if drop_owner {
+                let handle = task.abort_handle();
+                drop(UdpSchedulerOwner(task));
+                timeout(Duration::from_secs(2), async {
+                    while !handle.is_finished() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            } else {
+                client_conn.close(0u32.into(), b"test close");
+                timeout(Duration::from_secs(2), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            assert!(tx.is_closed());
+            server_conn.close(0u32.into(), b"test done");
+        }
     }
 }

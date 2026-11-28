@@ -1,0 +1,1042 @@
+[
+  {
+    "run": "control-admission4",
+    "profile": "delay-only",
+    "connections": 4,
+    "successful_socket_writes": 2427,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.017,
+    "relay_down_received": 2427,
+    "relay_down_matched": 2427,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 0,
+    "eligible_losses_matched_to_write": 0,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 2411,
+    "packing_to_write_p95_ms": 0.477,
+    "packing_to_write_max_ms": 4.983,
+    "cubic_window_cuts": 0,
+    "observed_spurious_losses": 0,
+    "observed_spurious_window_cuts": 0,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 1592,
+    "scheduler_admissions_matched_to_unique_write": 1588,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0x40b895e0a000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x40b895ec2000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x40b895ec21a0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x40b895e4c4e0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 0.020875,
+    "min_admitted_packet_socket_gap_ms": 0.017
+  },
+  {
+    "run": "control-admission4",
+    "profile": "reorder-only",
+    "connections": 4,
+    "successful_socket_writes": 2522,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.016,
+    "relay_down_received": 2522,
+    "relay_down_matched": 2522,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 419,
+    "eligible_losses_matched_to_write": 417,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 2502,
+    "packing_to_write_p95_ms": 0.275,
+    "packing_to_write_max_ms": 3.422,
+    "cubic_window_cuts": 238,
+    "observed_spurious_losses": 382,
+    "observed_spurious_window_cuts": 141,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 1594,
+    "scheduler_admissions_matched_to_unique_write": 1590,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0x34cd2755d040",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x34cd274f21a0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x34cd2760a000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x34cd2760a9c0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 0.019125,
+    "min_admitted_packet_socket_gap_ms": 0.016
+  },
+  {
+    "run": "control-admission4",
+    "profile": "delay-jitter",
+    "connections": 4,
+    "successful_socket_writes": 2677,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.017,
+    "relay_down_received": 2677,
+    "relay_down_matched": 2677,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 240,
+    "eligible_losses_matched_to_write": 240,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 2653,
+    "packing_to_write_p95_ms": 0.39,
+    "packing_to_write_max_ms": 4.425,
+    "cubic_window_cuts": 157,
+    "observed_spurious_losses": 393,
+    "observed_spurious_window_cuts": 140,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 1521,
+    "scheduler_admissions_matched_to_unique_write": 1517,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0x13e3e900a000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x13e3e8f55a00",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x13e3e93a8340",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x13e3e8e5eb60",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 0.021583,
+    "min_admitted_packet_socket_gap_ms": 0.017
+  },
+  {
+    "run": "control-admission4",
+    "profile": "delay-jitter-loss",
+    "connections": 4,
+    "successful_socket_writes": 2400,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.017,
+    "relay_down_received": 2400,
+    "relay_down_matched": 2400,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 202,
+    "eligible_losses_matched_to_write": 202,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 2380,
+    "packing_to_write_p95_ms": 0.558,
+    "packing_to_write_max_ms": 37.821,
+    "cubic_window_cuts": 143,
+    "observed_spurious_losses": 277,
+    "observed_spurious_window_cuts": 108,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 1320,
+    "scheduler_admissions_matched_to_unique_write": 1316,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0x3c3fee167040",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x3c3fee1cc1a0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x3c3fee1f01a0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x3c3fee167ba0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 0.02125,
+    "min_admitted_packet_socket_gap_ms": 0.017
+  },
+  {
+    "run": "scheduler5-admission4",
+    "profile": "delay-only",
+    "connections": 4,
+    "successful_socket_writes": 2397,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.038,
+    "relay_down_received": 2397,
+    "relay_down_matched": 2397,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 0,
+    "eligible_losses_matched_to_write": 0,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 2381,
+    "packing_to_write_p95_ms": 0.299,
+    "packing_to_write_max_ms": 19.655,
+    "cubic_window_cuts": 0,
+    "observed_spurious_losses": 0,
+    "observed_spurious_window_cuts": 0,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 1592,
+    "scheduler_admissions_matched_to_unique_write": 1588,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0x72945e646000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x72945e7e0000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x72945e7e01a0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x72945ea18680",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 5.025,
+    "min_admitted_packet_socket_gap_ms": 0.057
+  },
+  {
+    "run": "scheduler5-admission4",
+    "profile": "reorder-only",
+    "connections": 4,
+    "successful_socket_writes": 2691,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.036,
+    "relay_down_received": 2691,
+    "relay_down_matched": 2691,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 34,
+    "eligible_losses_matched_to_write": 32,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 2666,
+    "packing_to_write_p95_ms": 0.226,
+    "packing_to_write_max_ms": 4.632,
+    "cubic_window_cuts": 32,
+    "observed_spurious_losses": 147,
+    "observed_spurious_window_cuts": 23,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 1592,
+    "scheduler_admissions_matched_to_unique_write": 1588,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0x161c8965f040",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x161c896d6000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x161c89aa0000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x161c896749c0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 5.028458,
+    "min_admitted_packet_socket_gap_ms": 3.069
+  },
+  {
+    "run": "scheduler5-admission4",
+    "profile": "delay-jitter",
+    "connections": 4,
+    "successful_socket_writes": 2711,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.043,
+    "relay_down_received": 2711,
+    "relay_down_matched": 2711,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 159,
+    "eligible_losses_matched_to_write": 159,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 2693,
+    "packing_to_write_p95_ms": 0.252,
+    "packing_to_write_max_ms": 6.176,
+    "cubic_window_cuts": 117,
+    "observed_spurious_losses": 343,
+    "observed_spurious_window_cuts": 103,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 1562,
+    "scheduler_admissions_matched_to_unique_write": 1558,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0x14470eef8000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x14470ef57040",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x14470f128820",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x14470f2264e0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 5.0355,
+    "min_admitted_packet_socket_gap_ms": 1.982
+  },
+  {
+    "run": "scheduler5-admission4",
+    "profile": "delay-jitter-loss",
+    "connections": 4,
+    "successful_socket_writes": 2415,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.02,
+    "relay_down_received": 2415,
+    "relay_down_matched": 2415,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 158,
+    "eligible_losses_matched_to_write": 158,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 2393,
+    "packing_to_write_p95_ms": 0.262,
+    "packing_to_write_max_ms": 6.075,
+    "cubic_window_cuts": 127,
+    "observed_spurious_losses": 267,
+    "observed_spurious_window_cuts": 99,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 1313,
+    "scheduler_admissions_matched_to_unique_write": 1309,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0x7b6567f9c000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x7b6568052000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x7b6568053d40",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x7b6568126000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 5.041917,
+    "min_admitted_packet_socket_gap_ms": 1.282
+  },
+  {
+    "run": "control-admission2",
+    "profile": "delay-only",
+    "connections": 4,
+    "successful_socket_writes": 2391,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.018,
+    "relay_down_received": 2391,
+    "relay_down_matched": 2391,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 0,
+    "eligible_losses_matched_to_write": 0,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 2375,
+    "packing_to_write_p95_ms": 0.313,
+    "packing_to_write_max_ms": 1.379,
+    "cubic_window_cuts": 0,
+    "observed_spurious_losses": 0,
+    "observed_spurious_window_cuts": 0,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 1556,
+    "scheduler_admissions_matched_to_unique_write": 1552,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0x79233570a000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x7923356541a0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x792335959520",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x79233570a4e0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 0.023291,
+    "min_admitted_packet_socket_gap_ms": 0.018
+  },
+  {
+    "run": "control-admission2",
+    "profile": "reorder-only",
+    "connections": 4,
+    "successful_socket_writes": 2664,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.02,
+    "relay_down_received": 2664,
+    "relay_down_matched": 2664,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 425,
+    "eligible_losses_matched_to_write": 423,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 2640,
+    "packing_to_write_p95_ms": 0.173,
+    "packing_to_write_max_ms": 2.09,
+    "cubic_window_cuts": 246,
+    "observed_spurious_losses": 348,
+    "observed_spurious_window_cuts": 128,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 1586,
+    "scheduler_admissions_matched_to_unique_write": 1582,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0x209e7eb57040",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x209e7e96a1a0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x209e7ea9a000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x209e7f012680",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 0.020625,
+    "min_admitted_packet_socket_gap_ms": 0.02
+  },
+  {
+    "run": "control-admission2",
+    "profile": "delay-jitter",
+    "connections": 4,
+    "successful_socket_writes": 2174,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.028,
+    "relay_down_received": 2174,
+    "relay_down_matched": 2174,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 203,
+    "eligible_losses_matched_to_write": 203,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 2148,
+    "packing_to_write_p95_ms": 0.346,
+    "packing_to_write_max_ms": 11.797,
+    "cubic_window_cuts": 143,
+    "observed_spurious_losses": 331,
+    "observed_spurious_window_cuts": 129,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 1197,
+    "scheduler_admissions_matched_to_unique_write": 1193,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0x62d04b85d040",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x62d04b940000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x62d04b85d380",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x62d04b940ea0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 0.024542,
+    "min_admitted_packet_socket_gap_ms": 0.028
+  },
+  {
+    "run": "control-admission2",
+    "profile": "delay-jitter-loss",
+    "connections": 4,
+    "successful_socket_writes": 1907,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.02,
+    "relay_down_received": 1907,
+    "relay_down_matched": 1907,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 190,
+    "eligible_losses_matched_to_write": 190,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 1882,
+    "packing_to_write_p95_ms": 0.398,
+    "packing_to_write_max_ms": 3.987,
+    "cubic_window_cuts": 117,
+    "observed_spurious_losses": 271,
+    "observed_spurious_window_cuts": 90,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 1061,
+    "scheduler_admissions_matched_to_unique_write": 1057,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0x93d7c5c5040",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x93d7c48a000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x93d7c4e0340",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x93d7c4e1040",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 0.021709,
+    "min_admitted_packet_socket_gap_ms": 0.02
+  },
+  {
+    "run": "scheduler5-admission2",
+    "profile": "delay-only",
+    "connections": 4,
+    "successful_socket_writes": 2019,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.04,
+    "relay_down_received": 2019,
+    "relay_down_matched": 2019,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 0,
+    "eligible_losses_matched_to_write": 0,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 2003,
+    "packing_to_write_p95_ms": 0.277,
+    "packing_to_write_max_ms": 13.051,
+    "cubic_window_cuts": 0,
+    "observed_spurious_losses": 0,
+    "observed_spurious_window_cuts": 0,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 1337,
+    "scheduler_admissions_matched_to_unique_write": 1333,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0x5174ad682000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x5174ad4f7040",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x5174ad4f7380",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x5174ad8581a0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 5.026042,
+    "min_admitted_packet_socket_gap_ms": 3.619
+  },
+  {
+    "run": "scheduler5-admission2",
+    "profile": "reorder-only",
+    "connections": 4,
+    "successful_socket_writes": 2827,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.035,
+    "relay_down_received": 2827,
+    "relay_down_matched": 2827,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 13,
+    "eligible_losses_matched_to_write": 12,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 2809,
+    "packing_to_write_p95_ms": 0.165,
+    "packing_to_write_max_ms": 2.4,
+    "cubic_window_cuts": 13,
+    "observed_spurious_losses": 165,
+    "observed_spurious_window_cuts": 5,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 1591,
+    "scheduler_admissions_matched_to_unique_write": 1587,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0x138bba850000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x138bba8501a0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x138bbaaf6340",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x138bba7469c0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 5.028875,
+    "min_admitted_packet_socket_gap_ms": 4.808
+  },
+  {
+    "run": "scheduler5-admission2",
+    "profile": "delay-jitter",
+    "connections": 4,
+    "successful_socket_writes": 2238,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.026,
+    "relay_down_received": 2238,
+    "relay_down_matched": 2238,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 125,
+    "eligible_losses_matched_to_write": 125,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 2216,
+    "packing_to_write_p95_ms": 0.202,
+    "packing_to_write_max_ms": 4.256,
+    "cubic_window_cuts": 91,
+    "observed_spurious_losses": 254,
+    "observed_spurious_window_cuts": 83,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 1244,
+    "scheduler_admissions_matched_to_unique_write": 1240,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0x35fb156a2000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x35fb1560a1a0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x35fb15b08340",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x35fb15b08ea0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 5.034167,
+    "min_admitted_packet_socket_gap_ms": 1.934
+  },
+  {
+    "run": "scheduler5-admission2",
+    "profile": "delay-jitter-loss",
+    "connections": 4,
+    "successful_socket_writes": 1855,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.026,
+    "relay_down_received": 1855,
+    "relay_down_matched": 1855,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 123,
+    "eligible_losses_matched_to_write": 123,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 1834,
+    "packing_to_write_p95_ms": 0.216,
+    "packing_to_write_max_ms": 5.626,
+    "cubic_window_cuts": 92,
+    "observed_spurious_losses": 192,
+    "observed_spurious_window_cuts": 75,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 1028,
+    "scheduler_admissions_matched_to_unique_write": 1024,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0x6bfc1988a000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x6bfc1988a340",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x6bfc19a9e340",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x6bfc19c949c0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 5.036333,
+    "min_admitted_packet_socket_gap_ms": 4.034
+  },
+  {
+    "run": "scheduler5-admission2-repeat",
+    "profile": "delay-only",
+    "connections": 4,
+    "successful_socket_writes": 2057,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.041,
+    "relay_down_received": 2057,
+    "relay_down_matched": 2057,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 0,
+    "eligible_losses_matched_to_write": 0,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 2041,
+    "packing_to_write_p95_ms": 0.273,
+    "packing_to_write_max_ms": 4.336,
+    "cubic_window_cuts": 0,
+    "observed_spurious_losses": 0,
+    "observed_spurious_window_cuts": 0,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 1344,
+    "scheduler_admissions_matched_to_unique_write": 1340,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0x7c9d59882000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x7c9d596f1040",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x7c9d59922b60",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x7c9d59922820",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 5.038875,
+    "min_admitted_packet_socket_gap_ms": 4.058
+  },
+  {
+    "run": "scheduler5-admission2-repeat",
+    "profile": "reorder-only",
+    "connections": 4,
+    "successful_socket_writes": 2793,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.03,
+    "relay_down_received": 2793,
+    "relay_down_matched": 2793,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 28,
+    "eligible_losses_matched_to_write": 26,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 2768,
+    "packing_to_write_p95_ms": 0.201,
+    "packing_to_write_max_ms": 11.838,
+    "cubic_window_cuts": 27,
+    "observed_spurious_losses": 176,
+    "observed_spurious_window_cuts": 18,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 1590,
+    "scheduler_admissions_matched_to_unique_write": 1586,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0xa6dc3f82000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0xa6dc3e6a1a0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0xa6dc3f3a9c0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0xa6dc3ede680",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 5.033042,
+    "min_admitted_packet_socket_gap_ms": 4.703
+  },
+  {
+    "run": "scheduler5-admission2-repeat",
+    "profile": "delay-jitter",
+    "connections": 4,
+    "successful_socket_writes": 2172,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.041,
+    "relay_down_received": 2172,
+    "relay_down_matched": 2172,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 126,
+    "eligible_losses_matched_to_write": 126,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 2150,
+    "packing_to_write_p95_ms": 0.247,
+    "packing_to_write_max_ms": 30.087,
+    "cubic_window_cuts": 98,
+    "observed_spurious_losses": 254,
+    "observed_spurious_window_cuts": 87,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 1241,
+    "scheduler_admissions_matched_to_unique_write": 1237,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0x76b9f4802000",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x76b9f48021a0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x76b9f48024e0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x76b9f4d16b60",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 5.040375,
+    "min_admitted_packet_socket_gap_ms": 2.239
+  },
+  {
+    "run": "scheduler5-admission2-repeat",
+    "profile": "delay-jitter-loss",
+    "connections": 4,
+    "successful_socket_writes": 1779,
+    "failed_socket_writes": 0,
+    "path_probe_writes": 0,
+    "min_normal_attempt_gap_ms": 0.038,
+    "relay_down_received": 1779,
+    "relay_down_matched": 1779,
+    "relay_down_unmatched": 0,
+    "eligible_loss_declarations": 111,
+    "eligible_losses_matched_to_write": 111,
+    "losses_declared_before_socket_attempt": 0,
+    "packing_to_write_samples": 1761,
+    "packing_to_write_p95_ms": 0.223,
+    "packing_to_write_max_ms": 5.297,
+    "cubic_window_cuts": 84,
+    "observed_spurious_losses": 166,
+    "observed_spurious_window_cuts": 66,
+    "scheduler_handlers": 4,
+    "scheduler_admissions": 984,
+    "scheduler_admissions_matched_to_unique_write": 980,
+    "scheduler_unmatched_packets": [
+      {
+        "handler": "0x298b2625d040",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x298b262a81a0",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x298b2625dd40",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      },
+      {
+        "handler": "0x298b2662c340",
+        "packet": 0,
+        "space": "1-RTT",
+        "bytes": 123
+      }
+    ],
+    "min_scheduler_admission_gap_ms": 5.032458,
+    "min_admitted_packet_socket_gap_ms": 0.209
+  }
+]

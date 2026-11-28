@@ -85,6 +85,68 @@ pub fn encode_udp_datagram(dg: &UdpDatagram) -> Bytes {
     buf.freeze()
 }
 
+/// Split a complete packet to fit the current QUIC datagram limit.
+pub fn fragment_udp_datagram(
+    dg: &UdpDatagram,
+    limit: usize,
+) -> Result<Vec<Bytes>, blackwire_common::ProxyError> {
+    use blackwire_common::ProxyError;
+    if dg.data.len() > crate::udp_fragment::MAX_UDP_SIZE {
+        return Err(ProxyError::Protocol(
+            "Hysteria2 UDP payload exceeds 65507 bytes".into(),
+        ));
+    }
+    let mut fragment = dg.clone();
+    fragment.frag_id = 0;
+    fragment.frag_num = 1;
+    fragment.data = Bytes::new();
+    let header = encode_udp_datagram(&fragment).len();
+    let capacity = limit
+        .checked_sub(header)
+        .filter(|size| *size > 0)
+        .ok_or_else(|| {
+            ProxyError::Protocol("Hysteria2 datagram limit cannot fit address and payload".into())
+        })?;
+    let count = dg.data.len().div_ceil(capacity).max(1);
+    fragment.frag_num = u8::try_from(count)
+        .map_err(|_| ProxyError::Protocol("Hysteria2 requires more than 255 fragments".into()))?;
+    let mut output = Vec::with_capacity(count);
+    for index in 0..count {
+        fragment.frag_id = index as u8;
+        let start = index * capacity;
+        fragment.data = dg.data.slice(start..(start + capacity).min(dg.data.len()));
+        output.push(encode_udp_datagram(&fragment));
+    }
+    Ok(output)
+}
+
+pub(crate) fn reassemble_udp_datagram(
+    assembler: &mut crate::udp_fragment::Reassembler<Destination>,
+    dg: UdpDatagram,
+) -> Result<Option<UdpDatagram>, blackwire_common::ProxyError> {
+    let session_id = dg.session_id;
+    let packet_id = dg.packet_id;
+    // Hysteria2 ignores Fragment ID for unfragmented packets.
+    let index = if dg.frag_num == 1 { 0 } else { dg.frag_id };
+    Ok(assembler
+        .push(
+            (session_id, packet_id),
+            dg.frag_num,
+            index,
+            Some(dg.dest),
+            dg.data,
+            std::time::Instant::now(),
+        )?
+        .map(|(dest, data)| UdpDatagram {
+            session_id,
+            packet_id,
+            frag_id: 0,
+            frag_num: 1,
+            dest,
+            data,
+        }))
+}
+
 /// Decode a `UdpDatagram` from a raw byte slice received as a QUIC datagram.
 ///
 /// # Errors
@@ -714,6 +776,20 @@ impl FecEncoder {
         }
     }
 
+    // Pool-only maintenance: remove closed flows and bound retained parity input.
+    pub(crate) fn maintain_pool(&mut self, live: impl Fn(u32) -> bool) {
+        self.expire_stale();
+        self.groups.retain(|(id, _), _| live(*id));
+        self.active_dns_flows.retain(|id| live(*id));
+        while self.groups.len() > 64 || self.groups.values().map(|group| {
+            group.slots.iter().flatten().map(Bytes::len).sum::<usize>()
+        }).sum::<usize>() > 1024 * 1024 {
+            let Some(key) = self.groups.iter().min_by_key(|(_, group)| group.created).map(|(key, _)| *key) else { break };
+            self.groups.remove(&key);
+            record_datagram_fallback("pool-fec-capacity");
+        }
+    }
+
     /// Return cumulative encoder-side FEC counters.
     pub fn snapshot(&self) -> FecSnapshot {
         FecSnapshot {
@@ -774,6 +850,11 @@ impl FecDecoder {
         let Ok(dg) = decode_udp_datagram(&raw) else {
             return Vec::new();
         };
+        // Native fragments share a packet ID; the reassembler owns their deduplication.
+        // They must bypass FEC's whole-packet seen set, even when FEC is disabled.
+        if dg.frag_num != 1 {
+            return vec![dg];
+        }
         if let Some(parity) = decode_xor_parity(&dg) {
             if !self.policy.enabled() {
                 record_datagram_fallback("fec-disabled");
@@ -891,6 +972,24 @@ impl FecDecoder {
         self.stale_drops += dropped as u64;
         for _ in 0..dropped {
             record_fec_stale_drop();
+        }
+    }
+
+    // Pool-only maintenance runs after decode, on flow drop and on the reader timer.
+    pub(crate) fn maintain_pool(&mut self, live: impl Fn(u32) -> bool) {
+        self.expire_stale();
+        self.groups.retain(|(id, _), _| live(*id));
+        self.seen.retain(|(id, _)| live(*id));
+        self.seen_order.retain(|(id, _)| live(*id));
+        while self.groups.len() > 64 || self.groups.values().map(|group| {
+            group.slots.iter().flatten().map(Bytes::len).sum::<usize>() + group.parity.as_ref().map_or(0, |parity| {
+                parity.parity.len() + parity.dest.as_ref().map_or(0, |dest| match dest { Destination::Domain(name, _) => name.len(), _ => 0 })
+            })
+        }).sum::<usize>() > 1024 * 1024 {
+            let Some(key) = self.groups.iter().min_by_key(|(_, group)| group.created).map(|(key, _)| *key) else { break };
+            self.groups.remove(&key);
+            self.stale_drops += 1;
+            record_datagram_fallback("pool-fec-capacity");
         }
     }
 
@@ -1196,6 +1295,46 @@ fn mode_from_byte(mode: u8) -> Option<FecMode> {
         _ => None,
     }
 }
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    #[test]
+    fn pool_fec_state_bounds_and_closed_flow_purge() {
+        let policy = FecPolicy { mode: FecMode::Xor1OfN, max_overhead_percent: 255, group_size: 4,
+            disable_for_sequential_dns: false, min_concurrency_for_block_fec: 1,
+            max_generation_delay: Duration::from_secs(10), ..FecPolicy::default() };
+        let mut encoder = FecEncoder::new(policy);
+        let mut decoder = FecDecoder::new(policy);
+        for index in 0..100 {
+            let packet = UdpDatagram { session_id: 1, packet_id: index * 4, frag_id: 0, frag_num: 1,
+                dest: Destination::V4("127.0.0.1".parse().unwrap(), 53), data: Bytes::from(vec![1; 20000]) };
+            let raw = encode_udp_datagram(&packet);
+            encoder.protect(&packet, &raw);
+            decoder.decode(raw);
+            encoder.maintain_pool(|id| id == 1);
+            decoder.maintain_pool(|id| id == 1);
+            assert!(encoder.groups.len() <= 64 && decoder.groups.len() <= 64);
+            let encoder_bytes: usize = encoder.groups.values().flat_map(|group| group.slots.iter().flatten()).map(Bytes::len).sum();
+            let decoder_bytes: usize = decoder.groups.values().flat_map(|group| group.slots.iter().flatten()).map(Bytes::len).sum();
+            assert!(encoder_bytes <= 1024 * 1024 && decoder_bytes <= 1024 * 1024);
+        }
+        assert!(!encoder.groups.is_empty() && !decoder.groups.is_empty());
+        encoder.maintain_pool(|_| false);
+        decoder.maintain_pool(|_| false);
+        assert!(encoder.groups.is_empty() && encoder.active_dns_flows.is_empty());
+        assert!(decoder.groups.is_empty() && decoder.seen.is_empty() && decoder.seen_order.is_empty());
+        // Zero-payload groups must still obey the count bound.
+        for index in 0..100 {
+            let packet = UdpDatagram { session_id: 1, packet_id: index * 4, frag_id: 0, frag_num: 1,
+                dest: Destination::V4("127.0.0.1".parse().unwrap(), 53), data: Bytes::new() };
+            let raw = encode_udp_datagram(&packet);
+            encoder.protect(&packet, &raw); decoder.decode(raw);
+            encoder.maintain_pool(|_| true); decoder.maintain_pool(|_| true);
+        }
+        assert!(encoder.groups.len() <= 64 && decoder.groups.len() <= 64);
+    }
+}
+
 }
 
 #[cfg(feature = "experimental-fec")]
@@ -1235,6 +1374,8 @@ mod production_fec_disabled {
             Self
         }
 
+        pub(crate) fn maintain_pool(&mut self, _live: impl Fn(u32) -> bool) {}
+
         /// Returns `None` because protected packets are not emitted when FEC is disabled.
         pub fn protect(&mut self, _original: &UdpDatagram, _encoded: &Bytes) -> Option<Bytes> {
             None
@@ -1250,6 +1391,8 @@ mod production_fec_disabled {
         pub fn new(_policy: FecPolicy) -> Self {
             Self
         }
+
+        pub(crate) fn maintain_pool(&mut self, _live: impl Fn(u32) -> bool) {}
 
         /// Decodes a packet stream by returning the datagram payloads directly.
         pub fn decode(&mut self, raw: Bytes) -> Vec<UdpDatagram> {
@@ -1640,5 +1783,69 @@ mod tests {
         let parity = parity.expect("parity datagram");
         assert!(emitted_after > 5);
         assert!(parity.len() * 100 <= emitted_wire_bytes * 20);
+    }
+    #[test]
+    fn fragmentation_reassembles_reverse_order_and_validates_limits() {
+        for dest in [
+            Destination::V4(Ipv4Addr::LOCALHOST, 53),
+            Destination::V6(Ipv6Addr::LOCALHOST, 53),
+            Destination::Domain("fragment.test".into(), 53),
+        ] {
+            for size in [0, 1, 4096, crate::udp_fragment::MAX_UDP_SIZE] {
+                let packet = UdpDatagram {
+                    session_id: 1,
+                    packet_id: 2,
+                    frag_id: 0,
+                    frag_num: 1,
+                    dest: dest.clone(),
+                    data: Bytes::from(vec![0xab; size]),
+                };
+                let fragments = fragment_udp_datagram(&packet, 1200).unwrap();
+                assert!(fragments.iter().all(|wire| wire.len() <= 1200));
+                let mut buffer = crate::udp_fragment::Reassembler::default();
+                let mut result = None;
+                for wire in fragments.into_iter().rev() {
+                    result =
+                        reassemble_udp_datagram(&mut buffer, decode_udp_datagram(&wire).unwrap())
+                            .unwrap()
+                            .or(result);
+                }
+                assert_eq!(result.unwrap(), packet);
+            }
+        }
+        let packet = UdpDatagram {
+            session_id: 1,
+            packet_id: 2,
+            frag_id: 0,
+            frag_num: 1,
+            dest: Destination::V4(Ipv4Addr::LOCALHOST, 53),
+            data: Bytes::from(vec![0; 65508]),
+        };
+        assert!(fragment_udp_datagram(&packet, 1200).is_err());
+        let mut bounded = packet.clone();
+        bounded.data = Bytes::from(vec![0; 256]);
+        let header = encode_udp_datagram(&UdpDatagram {
+            data: Bytes::new(),
+            ..bounded.clone()
+        })
+        .len();
+        assert!(fragment_udp_datagram(&bounded, header + 1).is_err());
+        bounded.frag_id = 255;
+        assert_eq!(
+            reassemble_udp_datagram(&mut crate::udp_fragment::Reassembler::default(), bounded)
+                .unwrap()
+                .unwrap()
+                .data
+                .len(),
+            256
+        );
+        assert!(fragment_udp_datagram(
+            &UdpDatagram {
+                data: Bytes::new(),
+                ..packet
+            },
+            1
+        )
+        .is_err());
     }
 }

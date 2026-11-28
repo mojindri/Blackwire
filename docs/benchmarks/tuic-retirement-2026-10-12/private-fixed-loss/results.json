@@ -1,0 +1,399 @@
+{
+  "checks": [
+    "eight full-size initial TUIC routes",
+    "all retained and replacement flows recover full-size after loss",
+    "peer upstream ports released before stopping peer or proxy"
+  ],
+  "phases": [
+    {
+      "name": "replacement",
+      "start_ns": 1791758050816144000,
+      "end_ns": 1791758051938239000,
+      "peer_receipt_ns": 1791758051175302000,
+      "activation_observed_ns": 1791758051735750000,
+      "state": {
+        "desired": 34,
+        "active": 34,
+        "status": "active",
+        "error": ""
+      },
+      "held_reply_bytes": 4096,
+      "held_reply_received": true,
+      "old_peer_source": [
+        "127.0.0.1",
+        63104
+      ],
+      "new_peer_source": [
+        "127.0.0.1",
+        60258
+      ],
+      "drops": 4
+    },
+    {
+      "name": "bind-failure",
+      "start_ns": 1791758051938276000,
+      "end_ns": 1791758053177489000,
+      "peer_receipt_ns": 1791758052084651000,
+      "activation_observed_ns": 1791758052816663000,
+      "state": {
+        "desired": 35,
+        "active": 34,
+        "status": "failed",
+        "error": "binding inbound listener 'vless'"
+      },
+      "held_reply_bytes": 4096,
+      "held_reply_received": true,
+      "old_peer_source": [
+        "127.0.0.1",
+        63104
+      ],
+      "new_peer_source": [
+        "127.0.0.1",
+        50691
+      ],
+      "drops": 6
+    },
+    {
+      "name": "service-failure",
+      "start_ns": 1791758053177516000,
+      "end_ns": 1791758053966866000,
+      "peer_receipt_ns": 1791758053278996000,
+      "activation_observed_ns": 1791758053812267000,
+      "state": {
+        "desired": 36,
+        "active": 34,
+        "status": "failed",
+        "error": "invalid metrics addr 'invalid-metrics-address': invalid socket address syntax"
+      },
+      "held_reply_bytes": 4096,
+      "held_reply_received": true,
+      "old_peer_source": [
+        "127.0.0.1",
+        63104
+      ],
+      "new_peer_source": [
+        "127.0.0.1",
+        50191
+      ],
+      "drops": 4
+    },
+    {
+      "name": "initial",
+      "start_ns": 1791758053966880000,
+      "end_ns": 1791758055400567000,
+      "peer_receipt_ns": 1791758054012406000,
+      "activation_observed_ns": 1791758054922662000,
+      "state": {
+        "desired": 37,
+        "active": 37,
+        "status": "active",
+        "error": ""
+      },
+      "held_reply_bytes": 4096,
+      "held_reply_received": true,
+      "old_peer_source": [
+        "127.0.0.1",
+        63104
+      ],
+      "new_peer_source": [
+        "127.0.0.1",
+        62405
+      ],
+      "drops": 5
+    }
+  ],
+  "traffic": {
+    "sent": 88,
+    "received": 74,
+    "missed": 14,
+    "unfinished": 0
+  },
+  "fresh_timeouts": [],
+  "held_timeouts": [],
+  "setup_timeouts": [],
+  "fixture": "real CLI + disposable MySQL + external TUIC peer",
+  "success": false,
+  "drop_every": 50,
+  "peer_version": "sing-box version 1.13.13-blackwire-cleanup\n\nEnvironment: go1.26.1 darwin/arm64\nTags: with_quic\nCGO: enabled",
+  "released_peer_upstreams": [
+    [
+      "127.0.0.1",
+      49723
+    ],
+    [
+      "127.0.0.1",
+      50191
+    ],
+    [
+      "127.0.0.1",
+      50361
+    ],
+    [
+      "127.0.0.1",
+      50691
+    ],
+    [
+      "127.0.0.1",
+      52213
+    ],
+    [
+      "127.0.0.1",
+      53631
+    ],
+    [
+      "127.0.0.1",
+      60258
+    ],
+    [
+      "127.0.0.1",
+      62405
+    ],
+    [
+      "127.0.0.1",
+      63104
+    ],
+    [
+      "127.0.0.1",
+      63395
+    ],
+    [
+      "127.0.0.1",
+      63673
+    ],
+    [
+      "127.0.0.1",
+      64884
+    ]
+  ],
+  "unreleased_peer_upstreams": [],
+  "echo_source_tags": [
+    {
+      "source": [
+        "127.0.0.1",
+        49723
+      ],
+      "tags": [
+        "0000000700000000",
+        "0000000700000001",
+        "0000000700000002",
+        "0000000700000003",
+        "0000000700000004",
+        "0000000700000005",
+        "0000000700000006",
+        "0000000700000007",
+        "0000000700000008",
+        "0000000700000009",
+        "000000070000000a",
+        "000000070000000b",
+        "000000070000000c",
+        "000000070000000d",
+        "000000070000000e",
+        "00000007fffffffe"
+      ]
+    },
+    {
+      "source": [
+        "127.0.0.1",
+        50191
+      ],
+      "tags": [
+        "0000000b00000000",
+        "0000000afffffffe"
+      ]
+    },
+    {
+      "source": [
+        "127.0.0.1",
+        50361
+      ],
+      "tags": [
+        "0000000400000000",
+        "0000000400000001",
+        "0000000400000002",
+        "0000000400000003",
+        "0000000400000004",
+        "0000000400000005",
+        "0000000400000006",
+        "0000000400000007",
+        "0000000400000008",
+        "0000000400000009",
+        "000000040000000a",
+        "000000040000000b",
+        "000000040000000c",
+        "000000040000000d",
+        "000000040000000e",
+        "00000004fffffffe"
+      ]
+    },
+    {
+      "source": [
+        "127.0.0.1",
+        50691
+      ],
+      "tags": [
+        "0000000a00000000",
+        "00000009fffffffe"
+      ]
+    },
+    {
+      "source": [
+        "127.0.0.1",
+        52213
+      ],
+      "tags": [
+        "0000000100000000",
+        "0000000100000001",
+        "0000000100000002",
+        "0000000100000003",
+        "0000000100000004",
+        "0000000100000005",
+        "0000000100000006",
+        "0000000100000007",
+        "0000000100000008",
+        "0000000100000009",
+        "00000001fffffffe"
+      ]
+    },
+    {
+      "source": [
+        "127.0.0.1",
+        53631
+      ],
+      "tags": [
+        "0000000300000000",
+        "0000000300000001",
+        "0000000300000003",
+        "0000000300000004",
+        "0000000300000005",
+        "0000000300000006",
+        "0000000300000007",
+        "0000000300000008",
+        "0000000300000009",
+        "000000030000000a",
+        "00000003fffffffe"
+      ]
+    },
+    {
+      "source": [
+        "127.0.0.1",
+        60258
+      ],
+      "tags": [
+        "0000000900000000",
+        "00000008fffffffe"
+      ]
+    },
+    {
+      "source": [
+        "127.0.0.1",
+        62405
+      ],
+      "tags": [
+        "0000000c00000000",
+        "0000000bfffffffe"
+      ]
+    },
+    {
+      "source": [
+        "127.0.0.1",
+        63104
+      ],
+      "tags": [
+        "0000000000000000",
+        "0000000000000064",
+        "00000000000000c8",
+        "000000000000012c",
+        "0000000000000190",
+        "00000000fffffffe"
+      ]
+    },
+    {
+      "source": [
+        "127.0.0.1",
+        63395
+      ],
+      "tags": [
+        "0000000600000000",
+        "0000000600000001",
+        "0000000600000002",
+        "0000000600000003",
+        "0000000600000004",
+        "0000000600000005",
+        "0000000600000006",
+        "0000000600000007",
+        "0000000600000008",
+        "0000000600000009",
+        "000000060000000a",
+        "000000060000000c",
+        "000000060000000d",
+        "000000060000000e",
+        "000000060000000f",
+        "0000000600000010",
+        "00000006fffffffe"
+      ]
+    },
+    {
+      "source": [
+        "127.0.0.1",
+        63673
+      ],
+      "tags": [
+        "0000000200000000",
+        "0000000200000001",
+        "0000000200000002",
+        "0000000200000003",
+        "0000000200000005",
+        "0000000200000008",
+        "0000000200000009",
+        "00000002fffffffe"
+      ]
+    },
+    {
+      "source": [
+        "127.0.0.1",
+        64884
+      ],
+      "tags": [
+        "0000000500000000",
+        "0000000500000001",
+        "0000000500000002",
+        "0000000500000003",
+        "0000000500000004",
+        "0000000500000005",
+        "0000000500000006",
+        "0000000500000007",
+        "0000000500000008",
+        "0000000500000009",
+        "000000050000000a",
+        "000000050000000b",
+        "000000050000000c",
+        "000000050000000d",
+        "000000050000000e",
+        "000000050000000f",
+        "00000005fffffffe"
+      ]
+    }
+  ],
+  "cleanup_process_udp": "p83856\ncsing-box-cleanup\nf15\nn127.0.0.1:56037\np83869\ncblackwire\nf12\nn*:52887\nf14\nn*:57883\nf22\nn*:57270\nf33\nn*:61269",
+  "relay": {
+    "up_packets": 673,
+    "down_packets": 765,
+    "up_dropped": 10,
+    "down_dropped": 11,
+    "queue_dropped": 0,
+    "socket_errors": 0,
+    "admission_dropped": 0,
+    "up_reordered": 207,
+    "down_reordered": 229,
+    "trace_dropped": 0,
+    "upstream_sockets": 4
+  },
+  "cleanup_passed": true,
+  "lifecycle_passed": true,
+  "strict_deadlines_passed": false,
+  "error": "AssertionError('cleanup failures=0, held reply timeouts=[], strict deadlines=False')",
+  "binaries": {
+    "/path/to/user/Blackwire/target/debug/blackwire": "3062e8f8e154e243a8db320661ae91eb873fd549400e170052fbfb83236a0311",
+    "/private/tmp/blackwire-peer-cleanup-20261012/sing-box-cleanup": "82b08f792e8ba0a53066edd2fa1c213f4f4528b7063d3126419e700a2e70bf6b"
+  }
+}

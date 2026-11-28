@@ -169,4 +169,82 @@ mod tests {
             Some("ss-user")
         );
     }
+
+    #[tokio::test]
+    async fn instance_tun_ss2022_udp_restores_fakeip_and_reuses_native_association() {
+        use blackwire_protocol::ss2022::{inbound::Ss2022AuthStore, udp::relay_ss2022_udp};
+        use blackwire_transport::tun::{
+            build_udp_response_packet, parse_ip_packet, IpPacket, TransportProtocol, UdpNatTable,
+        };
+        use tokio::net::UdpSocket;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let upstream_port = upstream.local_addr().unwrap().port();
+            let proxy = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let proxy_port = proxy.local_addr().unwrap().port();
+            let auth = Ss2022AuthStore::new();
+            auth.replace_password("udp-password", None::<String>);
+            let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let dns_addr = dns.local_addr().unwrap();
+            let dns_task = tokio::spawn(async move {
+                let mut query = [0;4096];
+                loop {
+                    let (n, peer) = dns.recv_from(&mut query).await.unwrap();
+                    let mut end = 12;
+                    while query[end] != 0 { end += 1 + usize::from(query[end]); }
+                    end += 5; assert!(end <= n);
+                    let ipv4 = query[end-4..end-2] == [0,1];
+                    let mut response = query[..2].to_vec();
+                    response.extend_from_slice(&[0x81,0x80,0,1,0,u8::from(ipv4),0,0,0,0]);
+                    response.extend_from_slice(&query[12..end]);
+                    if ipv4 { response.extend_from_slice(&[0xc0,0x0c,0,1,0,1,0,0,0,60,0,4,127,0,0,1]); }
+                    dns.send_to(&response,peer).await.unwrap();
+                }
+            });
+            let upstream_task = tokio::spawn(async move {
+                let mut buffer = [0;4096];
+                let (n, first) = upstream.recv_from(&mut buffer).await.unwrap();
+                assert_eq!(&buffer[..n], b"one");
+                let (n, second) = upstream.recv_from(&mut buffer).await.unwrap();
+                assert_eq!(&buffer[..n], b"two");
+                assert_eq!(first, second);
+                for reply in [b"first".as_slice(), b"extra".as_slice(), b"third".as_slice()] {
+                    upstream.send_to(reply, first).await.unwrap();
+                }
+            });
+            let config = serde_json::from_value(json!({
+                "inbounds": [],
+                "dns": {"servers": [format!("udp://{dns_addr}")], "fake_ip": {"enabled": true, "pool": "198.18.0.0/30"}},
+                "outbounds": [{"tag": "proxy", "protocol": "shadowsocks", "settings": {
+                    "address": "127.0.0.1", "port": proxy_port, "password": "udp-password", "method": "2022-blake3-aes-256-gcm"
+                }}]
+            })).unwrap();
+            let instance = crate::Instance::from_config(Arc::new(config)).await.unwrap();
+            let server_config = serde_json::from_value(json!({"inbounds": [], "dns": {"servers": [format!("udp://{dns_addr}")]}, "outbounds": [{"tag":"direct", "protocol":"freedom"}]})).unwrap();
+            let server_instance = crate::Instance::from_config(Arc::new(server_config)).await.unwrap();
+            let relay = tokio::spawn(relay_ss2022_udp(proxy, auth, server_instance.dispatcher(), Arc::from("ss-test")));
+            let fake = instance.dns_module().unwrap().resolve_fake("session.test").unwrap();
+            let request = IpPacket {
+                src: fake.into(), dst: "10.0.0.2".parse().unwrap(),
+                src_port: upstream_port, dst_port: 12345, protocol: TransportProtocol::Udp,
+                header_len: 0, payload_offset: 0, transport_offset: 0, payload_len: 0,
+                tcp_seq: None, tcp_ack: None, tcp_flags: None,
+            };
+            let mut table = UdpNatTable::new(0, Duration::from_secs(60), 4).with_dispatcher(instance.dispatcher(), "tun-socks");
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            for payload in [b"one".as_slice(), b"two".as_slice()] {
+                let raw = build_udp_response_packet(&request, payload).unwrap();
+                table.forward(&parse_ip_packet(&raw).unwrap(), &raw, &tx).await.unwrap();
+            }
+            for payload in [b"first".as_slice(), b"extra".as_slice(), b"third".as_slice()] {
+                let raw = rx.recv().await.unwrap(); let reply = parse_ip_packet(&raw).unwrap();
+                assert_eq!(reply.src, fake); assert_eq!(reply.src_port, upstream_port); assert_eq!(reply.dst_port,12345);
+                assert_eq!(reply.payload(&raw).unwrap(),payload);
+            }
+            assert_eq!(table.len(),1);
+            table.clear_for_network_change(); assert!(table.is_empty());
+            upstream_task.await.unwrap(); relay.abort(); let _ = relay.await;
+            dns_task.abort(); let _ = dns_task.await;
+        }).await.unwrap();
+    }
 }

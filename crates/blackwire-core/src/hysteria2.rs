@@ -20,7 +20,7 @@ use blackwire_transport::{
 };
 use tokio::sync::Semaphore;
 
-use crate::net::listen_socket_addr;
+use crate::net::{listen_socket_addr, socket_addr_from_address_port};
 
 const HYSTERIA2_DEFAULT_STABLE_MBPS: u64 = 100;
 const HYSTERIA2_DEFAULT_THROUGHPUT_MBPS: u64 = 300;
@@ -66,10 +66,11 @@ pub(crate) fn build_hysteria2_outbound(
     quic: Option<&QuicConfig>,
 ) -> Result<Arc<dyn blackwire_app::features::OutboundHandler>> {
     let client_config = parse_client_config(cfg, quic)?;
-    Ok(Hysteria2OutboundHandler::new(
-        client_config,
-        cfg.tag.clone(),
-    ))
+    Ok(if cfg.settings.udp_pool_enabled == Some(true) {
+        Hysteria2OutboundHandler::new_with_udp_pool(client_config, cfg.tag.clone())
+    } else {
+        Hysteria2OutboundHandler::new(client_config, cfg.tag.clone())
+    })
 }
 
 // ── Config parsing ────────────────────────────────────────────────────────────
@@ -170,13 +171,30 @@ fn parse_client_config(
 ) -> Result<Hysteria2ClientConfig> {
     let s = &cfg.settings;
 
-    let server_str = s
-        .server
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("Hysteria2 outbound '{}' missing 'server'", cfg.tag))?;
-    let server: SocketAddr = server_str
-        .parse()
-        .with_context(|| format!("invalid Hysteria2 server address '{server_str}'"))?;
+    let server: SocketAddr = if let Some(server) = s.server.as_deref() {
+        server
+            .parse()
+            .with_context(|| format!("invalid Hysteria2 server address '{server}'"))?
+    } else {
+        // Relational snapshots store the host and port separately.
+        let address = s.address.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Hysteria2 outbound '{}' missing 'server' or 'address'",
+                cfg.tag
+            )
+        })?;
+        let port = s
+            .port
+            .ok_or_else(|| anyhow::anyhow!("Hysteria2 outbound '{}' missing 'port'", cfg.tag))?;
+        socket_addr_from_address_port(
+            address,
+            u64::from(port),
+            &format!(
+                "invalid Hysteria2 server address for outbound '{}'",
+                cfg.tag
+            ),
+        )?
+    };
 
     let password = s.auth.clone().unwrap_or_default();
 

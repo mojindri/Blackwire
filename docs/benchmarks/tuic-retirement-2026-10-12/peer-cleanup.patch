@@ -1,0 +1,14 @@
+--- a/tuic/service_packet.go
++++ b/tuic/service_packet.go
+@@ -57,9 +57,10 @@
+ 	udpConn, loaded := s.udpConnMap[message.sessionID]
+ 	s.udpAccess.RUnlock()
+ 	if !loaded || common.Done(udpConn.ctx) {
++		sessionID := message.sessionID
+ 		udpConn = newUDPPacketConn(auth.ContextWithUser(s.ctx, s.authUser), s.quicConn, udpStream, true, func() {
+ 			s.udpAccess.Lock()
+-			delete(s.udpConnMap, message.sessionID)
++			delete(s.udpConnMap, sessionID)
+ 			s.udpAccess.Unlock()
+ 		})
+ 		udpConn.sessionID = message.sessionID

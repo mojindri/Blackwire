@@ -8,6 +8,7 @@ pub mod http3;
 pub mod proto;
 pub mod tcp;
 pub mod udp;
+mod udp_pool;
 mod varint;
 
 pub use auth::AuthError;
@@ -26,7 +27,7 @@ use anyhow::Result;
 use arc_swap::ArcSwap;
 use blackwire_app::context::Context;
 use blackwire_app::dispatcher::Dispatcher;
-use blackwire_app::features::OutboundHandler;
+use blackwire_app::features::{OutboundHandler, UdpOutboundResponse, UdpOutboundSession};
 use blackwire_app::user_limits::UserConnectionLimiter;
 use blackwire_common::{Address, BoxedStream, ProxyError, ReunionStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -293,13 +294,7 @@ pub struct Hysteria2Client {
 struct Hysteria2ClientSession {
     conn: quinn::Connection,
     _endpoint: quinn::Endpoint,
-    _h3_driver: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for Hysteria2ClientSession {
-    fn drop(&mut self) {
-        self._h3_driver.abort();
-    }
+    _h3_driver: H3Driver,
 }
 
 impl Hysteria2Client {
@@ -368,7 +363,7 @@ impl Hysteria2Client {
 
         let h3_driver = timeout(
             CLIENT_AUTH_TIMEOUT,
-            client_h3_auth(&conn, &self.config.password, rx_bps),
+            client_h3_auth(&conn, &self.config.password, rx_bps, false),
         )
         .await
         .map_err(|_| ProxyError::Timeout)??;
@@ -477,12 +472,22 @@ fn configure_congestion(transport_config: &mut quinn::TransportConfig, cfg: &Con
     }
 }
 
+// Own the auth driver from its creation so auth errors and cancellation cannot
+// leave a task retaining the QUIC connection indefinitely.
+struct H3Driver(tokio::task::JoinHandle<()>);
+impl Drop for H3Driver {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Perform the HTTP/3 authentication handshake.
 async fn client_h3_auth(
     conn: &quinn::Connection,
     password: &str,
     rx_bps: u64,
-) -> Result<tokio::task::JoinHandle<()>, ProxyError> {
+    require_udp: bool,
+) -> Result<H3Driver, ProxyError> {
     use http::header::{HeaderName, HeaderValue};
     use http::{Method, Request};
 
@@ -490,7 +495,7 @@ async fn client_h3_auth(
         .await
         .map_err(|e| ProxyError::Transport(format!("h3 client: {e}")))?;
 
-    let driver_task = tokio::spawn(async move {
+    let driver_task = H3Driver(tokio::spawn(async move {
         // Hysteria2 uses HTTP/3 only for the auth request. After auth, TCP
         // proxy streams use raw QUIC stream type 0x401 and UDP uses QUIC
         // DATAGRAM. Polling the h3 driver to idle after auth can close the
@@ -498,7 +503,7 @@ async fn client_h3_auth(
         // without driving it once the auth exchange has completed.
         let _driver = driver;
         std::future::pending::<()>().await;
-    });
+    }));
 
     let mut auth_uri = String::with_capacity(proto::AUTH_HOST.len() + proto::AUTH_PATH.len() + 8);
     auth_uri.push_str("https://");
@@ -538,11 +543,13 @@ async fn client_h3_auth(
         .map_err(|e| ProxyError::Transport(format!("recv auth response: {e}")))?;
 
     if resp.status().as_u16() != proto::STATUS_AUTH_OK {
-        driver_task.abort();
         return Err(ProxyError::AuthFailed);
     }
 
-    let _auth = proto::auth_response_from_headers(resp.headers(), resp.status().as_u16());
+    let auth = proto::auth_response_from_headers(resp.headers(), resp.status().as_u16());
+    if require_udp && !auth.udp_enabled {
+        return Err(ProxyError::UnsupportedNetwork);
+    }
     Ok(driver_task)
 }
 
@@ -757,6 +764,7 @@ impl Pacer {
 /// Outbound handler that dials destinations through a Hysteria2 client.
 pub struct Hysteria2OutboundHandler {
     client: Arc<Hysteria2Client>,
+    udp_pool: Option<Arc<udp_pool::Pool>>,
     tag: String,
 }
 
@@ -768,7 +776,22 @@ impl Hysteria2OutboundHandler {
         tokio::spawn(async move {
             warm_client.prewarm().await;
         });
-        Arc::new(Self { client, tag })
+        Arc::new(Self {
+            client,
+            udp_pool: None,
+            tag,
+        })
+    }
+    /// Opt into UDP-only pooling. Configuration/reload wiring is separate.
+    pub fn new_with_udp_pool(config: Hysteria2ClientConfig, tag: String) -> Arc<Self> {
+        // TCP stays lazy here so constructing a UDP pool does not open an unrelated
+        // authentication connection or require an entered Tokio runtime.
+        let udp_pool = Some(Arc::new(udp_pool::Pool::new(config.clone())));
+        Arc::new(Self {
+            client: Arc::new(Hysteria2Client::new(config)),
+            udp_pool,
+            tag,
+        })
     }
 }
 
@@ -776,6 +799,41 @@ impl Hysteria2OutboundHandler {
 impl OutboundHandler for Hysteria2OutboundHandler {
     fn tag(&self) -> &str {
         &self.tag
+    }
+
+    async fn open_udp_session(
+        &self,
+        _ctx: &Context,
+        dest: &Address,
+    ) -> Result<Option<Arc<dyn UdpOutboundSession>>, ProxyError> {
+        if !self.client.config.datagram_enabled {
+            return Err(ProxyError::Protocol(
+                "Hysteria2 UDP DATAGRAM lane disabled".into(),
+            ));
+        }
+        let destination = match dest {
+            Address::Ipv4(ip, port) => udp::Destination::V4(*ip, *port),
+            Address::Ipv6(ip, port) => udp::Destination::V6(*ip, *port),
+            Address::Domain(name, port) => udp::Destination::Domain(name.clone(), *port),
+        };
+        let probe = udp::UdpDatagram {
+            session_id: 0,
+            packet_id: 0,
+            frag_id: 0,
+            frag_num: 1,
+            dest: destination.clone(),
+            data: bytes::Bytes::new(),
+        };
+        udp::decode_udp_datagram(&udp::encode_udp_datagram(&probe))
+            .map_err(|error| ProxyError::Protocol(error.to_string()))?;
+        if let Some(pool) = &self.udp_pool {
+            return Ok(Some(pool.open(dest.clone()).await?));
+        }
+        let session = Hysteria2UdpSession::connect(&self.client.config).await?;
+        Ok(Some(Arc::new(Hysteria2OutboundUdpSession {
+            session,
+            destination,
+        })))
     }
 
     async fn connect(&self, _ctx: &Context, dest: &Address) -> Result<BoxedStream, ProxyError> {
@@ -863,11 +921,36 @@ impl rustls::client::danger::ServerCertVerifier for SkipVerifier {
     }
 }
 
+struct Hysteria2OutboundUdpSession {
+    session: Hysteria2UdpSession,
+    destination: udp::Destination,
+}
+#[async_trait::async_trait]
+impl UdpOutboundSession for Hysteria2OutboundUdpSession {
+    async fn send(&self, payload: bytes::Bytes) -> Result<(), ProxyError> {
+        self.session.send(self.destination.clone(), payload)
+    }
+    async fn recv(&self) -> Result<UdpOutboundResponse, ProxyError> {
+        let packet = self.session.recv().await?;
+        let source = match packet.dest {
+            udp::Destination::V4(ip, port) => Address::Ipv4(ip, port),
+            udp::Destination::V6(ip, port) => Address::Ipv6(ip, port),
+            udp::Destination::Domain(name, port) => Address::Domain(name, port),
+        };
+        Ok(UdpOutboundResponse {
+            source,
+            data: packet.data,
+        })
+    }
+}
+
 /// A client-side Hysteria2 UDP session.
 ///
 /// Wraps the QUIC connection for sending and receiving UDP datagrams.
 /// Create one per client UDP flow (SOCKS5 session or test harness).
 pub struct Hysteria2UdpSession {
+    _h3_driver: H3Driver,
+    pending: StdMutex<std::collections::VecDeque<udp::UdpDatagram>>,
     conn: quinn::Connection,
     _endpoint: quinn::Endpoint,
     session_id: u32,
@@ -876,6 +959,37 @@ pub struct Hysteria2UdpSession {
     datagram_policy: DatagramPolicy,
     fec_encoder: StdMutex<udp::FecEncoder>,
     fec_decoder: StdMutex<udp::FecDecoder>,
+    reassembly: StdMutex<crate::udp_fragment::Reassembler<udp::Destination>>,
+}
+
+impl Drop for Hysteria2UdpSession {
+    fn drop(&mut self) {
+        self.conn.close(0u32.into(), b"UDP flow closed");
+        self._h3_driver.0.abort();
+    }
+}
+
+fn udp_client_config(config: &Hysteria2ClientConfig) -> Result<quinn::ClientConfig, ProxyError> {
+    let mut transport_config = quinn::TransportConfig::default();
+    crate::quic::apply_hysteria2_liveness(&mut transport_config);
+    configure_congestion(&mut transport_config, &config.congestion);
+    crate::quic::badnet::record_mode(config.congestion.mode);
+    crate::quic::badnet::record_endpoint_shards(config.endpoint_shards.max(1));
+    let (stream_rx, conn_rx, conn_tx) = crate::quic::bdp_windows_with_profile(
+        config.down_mbps,
+        config.up_mbps,
+        config.congestion.window_profile(),
+    );
+    transport_config.stream_receive_window(stream_rx);
+    transport_config.receive_window(conn_rx);
+    transport_config.send_window(conn_tx);
+    // Enable QUIC datagrams for UDP relay.
+    transport_config.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+    transport_config.datagram_send_buffer_size(2 * 1024 * 1024);
+
+    let transport_arc = Arc::new(transport_config);
+    build_hysteria2_client_config(config.skip_cert_verify, transport_arc)
+        .map_err(|e| ProxyError::Transport(e.to_string()))
 }
 
 impl Hysteria2UdpSession {
@@ -884,26 +998,7 @@ impl Hysteria2UdpSession {
     /// Returns a UDP session ready for `send` / `recv`.
     pub async fn connect(config: &Hysteria2ClientConfig) -> Result<Self, ProxyError> {
         let rx_bps = config.down_mbps.saturating_mul(1_000_000 / 8);
-        let mut transport_config = quinn::TransportConfig::default();
-        crate::quic::apply_hysteria2_liveness(&mut transport_config);
-        configure_congestion(&mut transport_config, &config.congestion);
-        crate::quic::badnet::record_mode(config.congestion.mode);
-        crate::quic::badnet::record_endpoint_shards(config.endpoint_shards.max(1));
-        let (stream_rx, conn_rx, conn_tx) = crate::quic::bdp_windows_with_profile(
-            config.down_mbps,
-            config.up_mbps,
-            config.congestion.window_profile(),
-        );
-        transport_config.stream_receive_window(stream_rx);
-        transport_config.receive_window(conn_rx);
-        transport_config.send_window(conn_tx);
-        // Enable QUIC datagrams for UDP relay.
-        transport_config.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-        transport_config.datagram_send_buffer_size(2 * 1024 * 1024);
-
-        let transport_arc = Arc::new(transport_config);
-        let client_config = build_hysteria2_client_config(config.skip_cert_verify, transport_arc)
-            .map_err(|e| ProxyError::Transport(e.to_string()))?;
+        let client_config = udp_client_config(config)?;
 
         let endpoint = crate::quic::build_client_endpoint_with_alpn_and_socket(
             config.skip_cert_verify,
@@ -918,9 +1013,16 @@ impl Hysteria2UdpSession {
             .await
             .map_err(|e| ProxyError::Transport(format!("QUIC handshake: {e}")))?;
 
-        client_h3_auth(&conn, &config.password, rx_bps).await?;
+        let h3_driver = timeout(
+            CLIENT_AUTH_TIMEOUT,
+            client_h3_auth(&conn, &config.password, rx_bps, true),
+        )
+        .await
+        .map_err(|_| ProxyError::Timeout)??;
 
         Ok(Self {
+            _h3_driver: h3_driver,
+            pending: StdMutex::new(std::collections::VecDeque::new()),
             conn,
             _endpoint: endpoint,
             session_id: rand::random(),
@@ -929,6 +1031,7 @@ impl Hysteria2UdpSession {
             datagram_policy: config.datagram_policy,
             fec_encoder: StdMutex::new(udp::FecEncoder::new(config.fec)),
             fec_decoder: StdMutex::new(udp::FecDecoder::new(config.fec)),
+            reassembly: StdMutex::new(crate::udp_fragment::Reassembler::default()),
         })
     }
 
@@ -952,47 +1055,79 @@ impl Hysteria2UdpSession {
             data,
         };
         let lane = self.datagram_policy.lane_for(&dg.dest, dg.data.len());
-        let encoded = udp::encode_udp_datagram(&dg);
-        let parity = if matches!(lane, DatagramLane::Priority) {
-            self.fec_encoder
-                .lock()
-                .map_err(|_| ProxyError::Transport("FEC encoder lock poisoned".into()))?
-                .protect(&dg, &encoded)
-        } else {
-            None
-        };
-        udp::record_datagram_packet(lane.class(), "tx");
-        crate::quic::record_endpoint_io("client", "tx", encoded.len());
-        self.conn
-            .send_datagram(encoded)
-            .map_err(|e| ProxyError::Transport(format!("send_datagram: {e}")))?;
-        if let Some(parity) = parity {
+        let limit = self
+            .conn
+            .max_datagram_size()
+            .ok_or_else(|| ProxyError::Protocol("peer does not support QUIC datagrams".into()))?;
+        let limit = limit.min(crate::quic::STABLE_UDP_DATAGRAM_LIMIT);
+        let fragments = udp::fragment_udp_datagram(&dg, limit)?;
+        let use_fec = fragments.len() == 1 && matches!(lane, DatagramLane::Priority);
+        for encoded in fragments {
+            let parity = if use_fec {
+                self.fec_encoder
+                    .lock()
+                    .map_err(|_| ProxyError::Transport("FEC encoder lock poisoned".into()))?
+                    .protect(&dg, &encoded)
+            } else {
+                None
+            };
+            udp::record_datagram_packet(lane.class(), "tx");
+            crate::quic::record_endpoint_io("client", "tx", encoded.len());
             self.conn
-                .send_datagram(parity)
-                .map_err(|e| ProxyError::Transport(format!("send FEC datagram: {e}")))?;
+                .send_datagram(encoded)
+                .map_err(|error| ProxyError::Transport(format!("send_datagram: {error}")))?;
+            if let Some(parity) = parity.filter(|packet| packet.len() <= limit) {
+                self.conn.send_datagram(parity).map_err(|error| {
+                    ProxyError::Transport(format!("send FEC datagram: {error}"))
+                })?;
+            }
         }
         Ok(())
     }
 
     /// Receive a UDP response datagram from the server.
     pub async fn recv(&self) -> Result<udp::UdpDatagram, ProxyError> {
-        let raw = self
-            .conn
-            .read_datagram()
-            .await
-            .map_err(|e| ProxyError::Transport(format!("read_datagram: {e}")))?;
-        crate::quic::record_endpoint_io("client", "rx", raw.len());
-        let decoded = self
-            .fec_decoder
-            .lock()
-            .map_err(|_| ProxyError::Transport("FEC decoder lock poisoned".into()))?
-            .decode(raw);
-        if let Some(dg) = decoded.into_iter().next() {
-            let lane = self.datagram_policy.lane_for(&dg.dest, dg.data.len());
-            udp::record_datagram_packet(lane.class(), "rx");
-            Ok(dg)
-        } else {
-            Err(ProxyError::Transport("received only FEC metadata".into()))
+        loop {
+            let queued = self
+                .pending
+                .lock()
+                .map_err(|_| ProxyError::Transport("UDP receive queue lock poisoned".into()))?
+                .pop_front();
+            if let Some(packet) = queued {
+                if packet.session_id != self.session_id {
+                    continue;
+                }
+                let packet = match udp::reassemble_udp_datagram(
+                    &mut *self.reassembly.lock().map_err(|_| {
+                        ProxyError::Transport("UDP reassembly lock poisoned".into())
+                    })?,
+                    packet,
+                ) {
+                    Ok(Some(packet)) => packet,
+                    Ok(None) | Err(_) => continue,
+                };
+                let lane = self
+                    .datagram_policy
+                    .lane_for(&packet.dest, packet.data.len());
+                udp::record_datagram_packet(lane.class(), "rx");
+                return Ok(packet);
+            }
+            let raw = self
+                .conn
+                .read_datagram()
+                .await
+                .map_err(|error| ProxyError::Transport(format!("read_datagram: {error}")))?;
+            crate::quic::record_endpoint_io("client", "rx", raw.len());
+            let decoded = self
+                .fec_decoder
+                .lock()
+                .map_err(|_| ProxyError::Transport("FEC decoder lock poisoned".into()))?
+                .decode(raw);
+            self.pending
+                .lock()
+                .map_err(|_| ProxyError::Transport("UDP receive queue lock poisoned".into()))?
+                .extend(decoded);
+            // Metadata-only FEC frames produce no payload; keep receiving.
         }
     }
 

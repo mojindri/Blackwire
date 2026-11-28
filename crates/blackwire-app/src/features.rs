@@ -44,6 +44,16 @@ pub struct UdpOutboundResponse {
     pub data: Bytes,
 }
 
+/// A destination-bound UDP association. Sending and receiving are independent,
+/// allowing zero, one, or many replies per send. Implementations must support
+/// concurrent send/recv and cancellation-safe recv. Dropping the final reference
+/// closes all association resources; no detached reader tasks may survive it.
+#[async_trait]
+pub trait UdpOutboundSession: Send + Sync + 'static {
+    async fn send(&self, payload: Bytes) -> Result<(), ProxyError>;
+    async fn recv(&self) -> Result<UdpOutboundResponse, ProxyError>;
+}
+
 impl OutboundConnectResult {
     /// Constructs a result wrapping a plain stream with no early-payload handling.
     pub fn stream(stream: BoxedStream) -> Self {
@@ -139,6 +149,16 @@ pub trait OutboundHandler: Send + Sync + 'static {
             wrote_early_payload,
             returned_early_response: None,
         })
+    }
+
+    /// Open a persistent association when implemented. `None` explicitly opts
+    /// into the existing roundtrip path; errors must not trigger direct bypass.
+    async fn open_udp_session(
+        &self,
+        _ctx: &Context,
+        _dest: &Address,
+    ) -> Result<Option<Arc<dyn UdpOutboundSession>>, ProxyError> {
+        Ok(None)
     }
 
     /// Send one UDP datagram through this outbound and wait for one reply.

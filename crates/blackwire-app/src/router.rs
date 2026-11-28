@@ -77,6 +77,25 @@ pub struct RoutingContext<'a> {
     pub sniffed_domain: Option<&'a str>,
 }
 
+impl<'a> RoutingContext<'a> {
+    /// Borrow shared connection metadata with a destination for this rule probe.
+    /// Resolved IP probes never overwrite the connection's effective destination.
+    pub fn from_connection(
+        connection: &'a crate::context::Context,
+        dest: &'a Address,
+        network: Network,
+    ) -> Self {
+        Self {
+            dest,
+            network,
+            inbound_tag: &connection.inbound_tag,
+            user: connection.user.as_deref(),
+            sniffed_protocol: connection.sniffed_protocol.as_deref(),
+            sniffed_domain: connection.sniffed_domain.as_deref(),
+        }
+    }
+}
+
 /// The routing trait. Can be swapped out at runtime via `ArcSwap`.
 pub trait Router: Send + Sync + 'static {
     /// Pick an outbound for the given connection context.

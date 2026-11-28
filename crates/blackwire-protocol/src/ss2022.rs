@@ -47,6 +47,9 @@ pub mod replay;
 pub mod stream;
 pub mod subkey;
 pub mod udp;
+mod udp_replay;
+pub mod udp_session;
+pub use udp_session::open_ss2022_udp_session;
 mod variable_header;
 
 #[cfg(feature = "fuzzing")]

@@ -70,7 +70,7 @@ fi
 while IFS= read -r reference; do
     path="${reference#../}"
     [ -e "$path" ] || fail "documentation references missing path: $reference"
-done < <(rg --no-filename -o '(\.\./)?examples/[A-Za-z0-9._/-]+' README.md docs | sort -u)
+done < <(rg --pcre2 --no-filename -o '(?<![A-Za-z0-9_/-])(\.\./)?examples/[A-Za-z0-9._/-]+' README.md docs | sort -u)
 
 workspace_version="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
 frontend_version="$(sed -n 's/[[:space:]]*"version":[[:space:]]*"\([^"]*\)",/\1/p' black-ui/frontend/package.json | head -n 1)"

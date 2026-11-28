@@ -8,19 +8,28 @@ use std::net::SocketAddr;
 use bytes::BytesMut;
 use std::sync::Arc;
 
-use blackwire_app::runtime_stats;
+#[cfg(test)]
+use blackwire_app::features::UdpOutboundSession;
+use blackwire_app::{context::Context, dispatcher::Dispatcher, runtime_stats};
+use bytes::Bytes;
+use std::{collections::HashMap, sync::Mutex, time::Duration};
 use tokio::io::AsyncReadExt;
 use tokio::net::UdpSocket;
+#[cfg(test)]
+use tokio::task::JoinHandle;
+use tokio::{sync::mpsc, time::Instant};
 
 use blackwire_common::{
     decode_socks5_address, write_socks5_address, Address, BoxedStream, ProxyError,
 };
 
+use crate::udp_relay::{routed_worker, Flow, UdpReplySink, FLOW_IDLE, FLOW_QUEUE, MAX_FLOWS};
+
 const SOCKS_UDP_HEADER: usize = 3;
 
 /// Parse a SOCKS5 UDP datagram; returns destination and payload slice.
 pub fn parse_udp_datagram(buf: &[u8]) -> Result<(Address, &[u8]), ProxyError> {
-    if buf.len() < SOCKS_UDP_HEADER {
+    if buf.len() <= SOCKS_UDP_HEADER {
         return Err(ProxyError::Protocol("SOCKS5 UDP datagram too short".into()));
     }
     if buf[0] != 0 || buf[1] != 0 {
@@ -64,99 +73,86 @@ pub fn encode_udp_datagram_into(
     Ok(())
 }
 
-async fn resolve_udp_dest(dest: &Address) -> Result<SocketAddr, ProxyError> {
-    match dest {
-        Address::Ipv4(ip, port) => Ok(SocketAddr::new((*ip).into(), *port)),
-        Address::Ipv6(ip, port) => Ok(SocketAddr::new((*ip).into(), *port)),
-        Address::Domain(name, port) => {
-            let mut addrs = tokio::net::lookup_host((name.as_str(), *port))
-                .await
-                .map_err(|e| ProxyError::DnsResolutionFailed(format!("{name}: {e}")))?;
-            addrs
-                .next()
-                .ok_or_else(|| ProxyError::DnsResolutionFailed(name.clone()))
-        }
-    }
-}
-
-/// Relay UDP until the SOCKS5 TCP control connection closes.
-///
-/// One upstream `UdpSocket` is bound once per association and reused for all
-/// datagrams, replacing the previous pattern of creating a new socket per packet.
+/// Relay until TCP control closes. Every destination uses shared routing;
+/// session-capable outbounds preserve independent, extra and empty replies.
+/// Flow/task drop cancels blocked route selection, sends and response reads.
 pub async fn relay_socks5_udp(
     mut control: BoxedStream,
     udp: UdpSocket,
     client_ip: std::net::IpAddr,
     inbound_tag: Arc<str>,
+    dispatcher: Arc<dyn Dispatcher>,
 ) -> Result<(), ProxyError> {
-    // Single upstream socket shared across all datagrams in this association.
-    let upstream_sock = UdpSocket::bind("0.0.0.0:0")
-        .await
-        .map_err(|e| ProxyError::Transport(format!("SOCKS5 UDP upstream bind: {e}")))?;
-
-    let mut buf = vec![0u8; 65535];
-    let mut reply_buf = vec![0u8; 65535];
-    let mut encode_buf = Vec::with_capacity(512);
-    let mut ctrl = [0u8; 64];
-
+    let udp = Arc::new(udp);
+    let replies: Arc<dyn UdpReplySink> = Arc::new(SocksReplySink(udp.clone()));
+    let mut flows: HashMap<(SocketAddr, Address), Flow> = HashMap::new();
+    let mut buffer = vec![0; 65535];
+    let mut ctrl = [0; 64];
+    let mut expiry = tokio::time::interval(Duration::from_secs(1));
+    expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            res = udp.recv_from(&mut buf) => {
-                let (n, peer) = res.map_err(|e| ProxyError::Transport(e.to_string()))?;
-                if peer.ip() != client_ip {
-                    continue;
-                }
-                if n < SOCKS_UDP_HEADER + 4 {
-                    continue;
-                }
-                let (dest, payload) = match parse_udp_datagram(&buf[..n]) {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-                if payload.is_empty() {
-                    continue;
-                }
-                let upstream = match resolve_udp_dest(&dest).await {
-                    Ok(a) => a,
-                    Err(_) => continue,
-                };
-                if upstream_sock.send_to(payload, upstream).await.is_err() {
-                    continue;
-                }
-                runtime_stats::record_relay_traffic(
-                    inbound_tag.as_ref(),
-                    None,
-                    payload.len() as u64,
-                    0,
-                );
-                if let Ok(Ok(m)) = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    upstream_sock.recv(&mut reply_buf),
-                )
-                .await
-                {
-                    if m > 0
-                        && encode_udp_datagram_into(&dest, &reply_buf[..m], &mut encode_buf)
-                            .is_ok()
-                    {
-                        runtime_stats::record_relay_traffic(
-                            inbound_tag.as_ref(),
-                            None,
-                            0,
-                            m as u64,
-                        );
-                        let _ = udp.send_to(&encode_buf, peer).await;
-                    }
-                }
-            }
             res = control.read(&mut ctrl) => {
-                match res {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
+                match res { Ok(0) | Err(_) => break, Ok(_) => {} }
+            }
+            _ = expiry.tick() => {
+                flows.retain(|_, flow| !flow.task.is_finished()
+                    && flow.activity.lock().unwrap().elapsed() < FLOW_IDLE);
+            }
+            res = udp.recv_from(&mut buffer) => {
+                let (n, peer) = res?;
+                if peer.ip() != client_ip { continue; }
+                let (destination, payload) = match parse_udp_datagram(&buffer[..n]) {
+                    Ok(packet) => packet,
+                    Err(_) => continue,
+                };
+                let key = (peer, destination.clone());
+                flows.retain(|_, flow| !flow.task.is_finished()
+                    && flow.activity.lock().unwrap().elapsed() < FLOW_IDLE);
+                if !flows.contains_key(&key) {
+                    if flows.len() >= MAX_FLOWS { continue; }
+                    let (tx, rx) = mpsc::channel(FLOW_QUEUE);
+                    let activity = Arc::new(Mutex::new(Instant::now()));
+                    let task = tokio::spawn(routed_worker(
+                        dispatcher.clone(), Context::new(inbound_tag.clone(), peer),
+                        destination, replies.clone(), rx, activity.clone(),
+                    ));
+                    flows.insert(key.clone(), Flow { packets: tx, task, activity });
+                }
+                let flow = flows.get(&key).expect("admitted SOCKS UDP flow");
+                if flow.packets.try_send(Bytes::copy_from_slice(payload)).is_ok() {
+                    *flow.activity.lock().unwrap() = Instant::now();
                 }
             }
         }
     }
-
     Ok(())
 }
+
+struct SocksReplySink(Arc<UdpSocket>);
+
+#[async_trait::async_trait]
+impl UdpReplySink for SocksReplySink {
+    async fn send(
+        &self,
+        context: &Context,
+        destination: &Address,
+        payload: Bytes,
+    ) -> Result<(), ProxyError> {
+        let frame = encode_udp_datagram(destination, &payload)?;
+        self.0
+            .send_to(&frame, context.source.expect("SOCKS UDP peer"))
+            .await?;
+        runtime_stats::record_relay_traffic(
+            &context.inbound_tag,
+            context.user.as_deref(),
+            0,
+            payload.len() as u64,
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "socks5_udp_tests.rs"]
+mod tests;

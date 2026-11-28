@@ -1,0 +1,366 @@
+{
+  "ack-only-control": {
+    "native_exit": 1,
+    "native_success": false,
+    "cleanup_passed": false,
+    "lifecycle_passed": false,
+    "strict_deadlines_passed": true,
+    "released_upstreams": 11,
+    "unreleased_upstreams": [
+      [
+        "127.0.0.1",
+        62959
+      ]
+    ],
+    "traffic": {
+      "sent": 92,
+      "received": 92,
+      "missed": 0,
+      "unfinished": 0
+    },
+    "fresh_timeouts": [],
+    "setup_timeouts": [],
+    "held_timeouts": [],
+    "phases": [
+      {
+        "name": "replacement",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 0
+      },
+      {
+        "name": "bind-failure",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 0
+      },
+      {
+        "name": "service-failure",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 0
+      },
+      {
+        "name": "initial",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 0
+      }
+    ],
+    "relay_client_sources": 4,
+    "relay_drops": 0
+  },
+  "grace-control-failure": {
+    "native_exit": 1,
+    "native_success": false,
+    "cleanup_passed": false,
+    "lifecycle_passed": false,
+    "strict_deadlines_passed": true,
+    "released_upstreams": 11,
+    "unreleased_upstreams": [
+      [
+        "127.0.0.1",
+        59298
+      ]
+    ],
+    "traffic": {
+      "sent": 89,
+      "received": 89,
+      "missed": 0,
+      "unfinished": 0
+    },
+    "fresh_timeouts": [],
+    "setup_timeouts": [],
+    "held_timeouts": [],
+    "phases": [
+      {
+        "name": "replacement",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 0
+      },
+      {
+        "name": "bind-failure",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 0
+      },
+      {
+        "name": "service-failure",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 0
+      },
+      {
+        "name": "initial",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 0
+      }
+    ],
+    "relay_client_sources": 4,
+    "relay_drops": 0
+  },
+  "unmodified-control": {
+    "native_exit": 0,
+    "native_success": true,
+    "cleanup_passed": true,
+    "lifecycle_passed": true,
+    "strict_deadlines_passed": true,
+    "released_upstreams": 12,
+    "unreleased_upstreams": [],
+    "traffic": {
+      "sent": 92,
+      "received": 92,
+      "missed": 0,
+      "unfinished": 0
+    },
+    "fresh_timeouts": [],
+    "setup_timeouts": [],
+    "held_timeouts": [],
+    "phases": [
+      {
+        "name": "replacement",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 0
+      },
+      {
+        "name": "bind-failure",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 0
+      },
+      {
+        "name": "service-failure",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 0
+      },
+      {
+        "name": "initial",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 0
+      }
+    ],
+    "relay_client_sources": 4,
+    "relay_drops": 0
+  },
+  "unmodified-loss": {
+    "native_exit": 1,
+    "native_success": false,
+    "cleanup_passed": true,
+    "lifecycle_passed": true,
+    "strict_deadlines_passed": false,
+    "released_upstreams": 12,
+    "unreleased_upstreams": [],
+    "traffic": {
+      "sent": 105,
+      "received": 88,
+      "missed": 17,
+      "unfinished": 0
+    },
+    "fresh_timeouts": [
+      {
+        "phase": "replacement",
+        "attempt": 0,
+        "bytes": 4096
+      }
+    ],
+    "setup_timeouts": [],
+    "held_timeouts": [],
+    "phases": [
+      {
+        "name": "replacement",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 3
+      },
+      {
+        "name": "bind-failure",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 3
+      },
+      {
+        "name": "service-failure",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 2
+      },
+      {
+        "name": "initial",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 3
+      }
+    ],
+    "relay_client_sources": 4,
+    "relay_drops": 25
+  },
+  "private-fixed-control": {
+    "native_exit": 0,
+    "native_success": true,
+    "cleanup_passed": true,
+    "lifecycle_passed": true,
+    "strict_deadlines_passed": true,
+    "released_upstreams": 12,
+    "unreleased_upstreams": [],
+    "traffic": {
+      "sent": 99,
+      "received": 99,
+      "missed": 0,
+      "unfinished": 0
+    },
+    "fresh_timeouts": [],
+    "setup_timeouts": [],
+    "held_timeouts": [],
+    "phases": [
+      {
+        "name": "replacement",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 0
+      },
+      {
+        "name": "bind-failure",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 0
+      },
+      {
+        "name": "service-failure",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 0
+      },
+      {
+        "name": "initial",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 0
+      }
+    ],
+    "relay_client_sources": 4,
+    "relay_drops": 0
+  },
+  "private-fixed-loss": {
+    "native_exit": 1,
+    "native_success": false,
+    "cleanup_passed": true,
+    "lifecycle_passed": true,
+    "strict_deadlines_passed": false,
+    "released_upstreams": 12,
+    "unreleased_upstreams": [],
+    "traffic": {
+      "sent": 88,
+      "received": 74,
+      "missed": 14,
+      "unfinished": 0
+    },
+    "fresh_timeouts": [],
+    "setup_timeouts": [],
+    "held_timeouts": [],
+    "phases": [
+      {
+        "name": "replacement",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 2
+      },
+      {
+        "name": "bind-failure",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 3
+      },
+      {
+        "name": "service-failure",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 2
+      },
+      {
+        "name": "initial",
+        "revision_marker_correct": true,
+        "peer_confirmed_before_marker": true,
+        "old_association_retained": true,
+        "held_reply_received": true,
+        "fresh_association_differs_from_original": true,
+        "window_drops": 3
+      }
+    ],
+    "relay_client_sources": 4,
+    "relay_drops": 21
+  }
+}

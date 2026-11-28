@@ -8,7 +8,7 @@
 //! AEAD nonce = decrypted separate header bytes `[4..16]`.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,18 +23,22 @@ use rand::RngExt;
 use tokio::net::UdpSocket;
 use tracing::{debug, warn};
 
-use blackwire_app::dns::DnsModule;
+use crate::udp_relay::{routed_worker, Flow, UdpReplySink, FLOW_IDLE, FLOW_QUEUE, MAX_FLOWS};
 use blackwire_app::runtime_stats;
+use blackwire_app::{context::Context, dispatcher::Dispatcher};
 use blackwire_app::{wait_for_user_write_budget, UserBandwidthDirection};
 use blackwire_common::{decode_socks5_address, write_socks5_address, Address, ProxyError};
+use bytes::Bytes;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 use super::inbound::Ss2022AuthStore;
+use super::udp_replay::ReplayWindow;
 
 const TYPE_CLIENT: u8 = 0x00;
 const TYPE_SERVER: u8 = 0x01;
 const MAX_TIME_DIFF: u64 = 30;
 /// Idle lifetime for a per-session upstream socket before it is torn down.
-const UDP_SESSION_IDLE: Duration = Duration::from_secs(30);
+const UDP_SESSION_IDLE: Duration = Duration::from_secs(60);
 const MAX_SESSIONS: usize = 4096;
 const AEAD_TAG_LEN: usize = 16;
 const SEPARATE_HEADER_LEN: usize = 16;
@@ -95,7 +99,10 @@ struct ServerUdpSession {
 impl ServerUdpSession {
     fn new(psk: &[u8; 32], client_session_id: u64) -> Self {
         let mut rng = rand::rng();
-        let server_session_id: u64 = rng.random();
+        let mut server_session_id: u64 = rng.random();
+        while server_session_id == client_session_id {
+            server_session_id = rng.random();
+        }
         let mut sid_bytes = [0u8; 8];
         sid_bytes.copy_from_slice(&server_session_id.to_be_bytes());
         let session_key = derive_session_key(psk, &sid_bytes);
@@ -111,19 +118,183 @@ impl ServerUdpSession {
     }
 }
 
-/// Per-session state held in the relay's session table.
-///
-/// One `SessionEntry` is created the first time a packet from a given
-/// `client_session_id` arrives. A single upstream `UdpSocket` is bound once
-/// and reused for all subsequent packets in the same session, eliminating the
-/// previous pattern of creating a new socket per packet.
+/// Replay records survive independently of routed association retirement.
 struct SessionEntry {
-    /// Persistent upstream socket — reused for every packet in this session.
-    upstream_sock: Arc<UdpSocket>,
-    /// Current client address, updated on every received packet (handles roaming).
     client_addr: Arc<Mutex<SocketAddr>>,
-    /// Timestamp of the last packet received for this session, used for LRU eviction.
-    last_used: Instant,
+    last_used: Arc<Mutex<Instant>>,
+    identity: Arc<Mutex<RoutingIdentity>>,
+    replay: ReplayWindow,
+    flows: HashMap<Address, Flow>,
+    replies: Arc<ReplySink>,
+}
+impl SessionEntry {
+    fn new(
+        socket: Arc<UdpSocket>,
+        psk: [u8; 32],
+        id: u64,
+        client: SocketAddr,
+        user: Option<Arc<str>>,
+    ) -> Self {
+        let client_addr = Arc::new(Mutex::new(client));
+        let last_used = Arc::new(Mutex::new(Instant::now()));
+        let identity = Arc::new(Mutex::new(RoutingIdentity {
+            source: client,
+            user,
+        }));
+        let replies = Arc::new(ReplySink {
+            socket,
+            psk,
+            session: ServerUdpSession::new(&psk, id),
+            next_packet: Mutex::new(Some(0)),
+            client_addr: client_addr.clone(),
+            activity: last_used.clone(),
+            identity: identity.clone(),
+        });
+        Self {
+            client_addr,
+            last_used,
+            identity,
+            replay: ReplayWindow::default(),
+            flows: HashMap::new(),
+            replies,
+        }
+    }
+    fn expire_flows(&mut self) {
+        self.flows.retain(|_, flow| {
+            !flow.task.is_finished() && flow.activity.lock().unwrap().elapsed() < FLOW_IDLE
+        });
+    }
+}
+type SessionKey = ([u8; 32], u64);
+const MAX_ROUTED_FLOWS: usize = MAX_SESSIONS;
+const PENDING_BYTES: usize = 2 * 1024 * 1024;
+struct SessionTable {
+    entries: HashMap<SessionKey, SessionEntry>,
+    flow_slots: Arc<Semaphore>,
+    pending_bytes: Arc<Semaphore>,
+}
+impl Default for SessionTable {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            flow_slots: Arc::new(Semaphore::new(MAX_ROUTED_FLOWS)),
+            pending_bytes: Arc::new(Semaphore::new(PENDING_BYTES)),
+        }
+    }
+}
+impl SessionTable {
+    fn expire(&mut self, now: Instant) {
+        self.entries
+            .retain(|_, session| now.duration_since(*session.last_used.lock()) < UDP_SESSION_IDLE);
+        for session in self.entries.values_mut() {
+            session.expire_flows();
+        }
+    }
+}
+
+// Bytes owns the reservation through queueing, dispatch and any handler clones.
+struct ReservedPayload {
+    payload: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
+}
+impl AsRef<[u8]> for ReservedPayload {
+    fn as_ref(&self) -> &[u8] {
+        &self.payload
+    }
+}
+
+struct RoutingIdentity {
+    source: SocketAddr,
+    user: Option<Arc<str>>,
+}
+
+struct ReplySink {
+    socket: Arc<UdpSocket>,
+    psk: [u8; 32],
+    session: ServerUdpSession,
+    next_packet: Mutex<Option<u64>>,
+    client_addr: Arc<Mutex<SocketAddr>>,
+    activity: Arc<Mutex<Instant>>,
+    identity: Arc<Mutex<RoutingIdentity>>,
+}
+
+/// The reservation follows both the worker and its owned response reader until
+/// cancellation has actually dropped their futures, rather than only queued abort.
+struct FlowReplySink {
+    inner: Arc<ReplySink>,
+    _slot: OwnedSemaphorePermit,
+}
+#[async_trait::async_trait]
+impl UdpReplySink for FlowReplySink {
+    fn routing_context(&self, context: &Context) -> Context {
+        self.inner.routing_context(context)
+    }
+    async fn send(
+        &self,
+        context: &Context,
+        source: &Address,
+        payload: Bytes,
+    ) -> Result<(), ProxyError> {
+        self.inner.send(context, source, payload).await
+    }
+}
+#[async_trait::async_trait]
+impl UdpReplySink for ReplySink {
+    fn routing_context(&self, base: &Context) -> Context {
+        let mut context = base.clone();
+        let identity = self.identity.lock();
+        context.source = Some(identity.source);
+        context.user = identity.user.clone();
+        context
+    }
+    async fn send(
+        &self,
+        context: &Context,
+        source: &Address,
+        payload: Bytes,
+    ) -> Result<(), ProxyError> {
+        // The server header contains eight more bytes than a client header.
+        if payload.len() > max_client_payload(source)?.saturating_sub(8) {
+            return Ok(());
+        }
+        *self.activity.lock() = Instant::now();
+        wait_for_user_write_budget(
+            context.user.as_deref(),
+            UserBandwidthDirection::Download,
+            payload.len(),
+        )
+        .await;
+        let packet = {
+            let mut next = self.next_packet.lock();
+            let packet = next.ok_or_else(|| {
+                ProxyError::Protocol("SS2022 UDP reply packet ID exhausted".into())
+            })?;
+            *next = packet.checked_add(1);
+            packet
+        };
+        let mut scratch = Vec::new();
+        let mut wire = Vec::new();
+        encode_server_packet_into(
+            &self.psk,
+            &self.session,
+            packet,
+            source,
+            &payload,
+            &mut scratch,
+            &mut wire,
+        )?;
+        // Resolve roaming only after every budget wait, never from replayed packets.
+        let client = *self.client_addr.lock();
+        self.socket.send_to(&wire, client).await?;
+        *self.activity.lock() = Instant::now();
+        runtime_stats::record_relay_traffic(
+            &context.inbound_tag,
+            context.user.as_deref(),
+            0,
+            payload.len() as u64,
+        );
+        Ok(())
+    }
 }
 
 /// Decode one SS2022 UDP client packet (SIP022 / sing-box compatible).
@@ -271,6 +442,59 @@ pub fn decode_server_packet(buf: &[u8], psk: &[u8; 32]) -> Result<Vec<u8>, Proxy
         .map_err(|_| ProxyError::Protocol("SS2022 UDP server decrypt failed".into()))
 }
 
+/// Fully authenticated server packet metadata for outbound replay checks.
+pub(crate) struct ServerPacket {
+    pub server_session_id: u64,
+    pub packet_id: u64,
+    pub client_session_id: u64,
+    pub source: Address,
+    pub payload: Vec<u8>,
+}
+
+pub(crate) fn decode_server_response(
+    buf: &[u8],
+    psk: &[u8; 32],
+) -> Result<ServerPacket, ProxyError> {
+    let header = decrypt_separate_header(psk, buf)?;
+    let mut plain = decode_server_packet(buf, psk)?;
+    if plain.len() < 20 || plain[0] != TYPE_SERVER {
+        return Err(ProxyError::Protocol(
+            "SS2022 UDP invalid server header".into(),
+        ));
+    }
+    let timestamp = u64::from_be_bytes(plain[1..9].try_into().unwrap());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if timestamp.abs_diff(now) > MAX_TIME_DIFF {
+        return Err(ProxyError::AuthFailed);
+    }
+    let client_session_id = u64::from_be_bytes(plain[9..17].try_into().unwrap());
+    let position = 19 + usize::from(u16::from_be_bytes([plain[17], plain[18]]));
+    let atyp = *plain
+        .get(position)
+        .ok_or_else(|| ProxyError::Protocol("SS2022 UDP truncated padding".into()))?;
+    let (source, consumed) =
+        decode_socks5_address(&plain[position + 1..], atyp, "SS2022 UDP server")?;
+    plain.drain(..position + 1 + consumed);
+    Ok(ServerPacket {
+        server_session_id: u64::from_be_bytes(header[..8].try_into().unwrap()),
+        packet_id: u64::from_be_bytes(header[8..].try_into().unwrap()),
+        client_session_id,
+        source,
+        payload: plain,
+    })
+}
+
+/// Conservative UDP wire limit usable on both IPv4 and IPv6 sockets.
+pub const MAX_UDP_WIRE_LEN: usize = 65507;
+pub fn max_client_payload(destination: &Address) -> Result<usize, ProxyError> {
+    let mut address = bytes::BytesMut::new();
+    write_socks5_address(&mut address, destination)?;
+    Ok(MAX_UDP_WIRE_LEN - SEPARATE_HEADER_LEN - AEAD_TAG_LEN - 11 - address.len())
+}
+
 /// Build a client → server packet (used by in-process e2e).
 pub fn encode_client_packet(
     psk: &[u8; 32],
@@ -279,6 +503,11 @@ pub fn encode_client_packet(
     dest: &Address,
     payload: &[u8],
 ) -> Result<Vec<u8>, ProxyError> {
+    if payload.len() > max_client_payload(dest)? {
+        return Err(ProxyError::Protocol(
+            "SS2022 UDP payload exceeds encrypted datagram limit".into(),
+        ));
+    }
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -317,10 +546,9 @@ pub fn encode_client_packet(
 
 /// Relay SS2022 UDP sessions on the given bound UDP socket.
 ///
-/// Each unique `client_session_id` gets a single persistent upstream
-/// `UdpSocket` (created once, not per packet). A long-running reply task
-/// per session loops over `recv_from` on that socket and routes replies back
-/// to the client, eliminating the previous one-socket-per-packet pattern.
+/// Authenticated sessions retain replay state separately from bounded routed
+/// destination flows. Replies share one server session and synchronized packet ID.
+/// No failure path opens an unselected direct socket.
 ///
 /// On Linux the inbound socket uses `recvmmsg(2)` to receive up to
 /// `RECV_BATCH` packets in a single syscall, reducing per-packet syscall
@@ -328,18 +556,18 @@ pub fn encode_client_packet(
 pub async fn relay_ss2022_udp(
     socket: Arc<UdpSocket>,
     auth: Arc<Ss2022AuthStore>,
-    dns: Option<Arc<DnsModule>>,
+    dispatcher: Arc<dyn Dispatcher>,
     inbound_tag: Arc<str>,
 ) {
-    let mut sessions: HashMap<u64, SessionEntry> = HashMap::new();
+    let mut sessions = SessionTable::default();
 
     #[cfg(target_os = "linux")]
     {
-        relay_ss2022_udp_batch(socket, auth, dns, inbound_tag, &mut sessions).await;
+        relay_ss2022_udp_batch(socket, auth, dispatcher, inbound_tag, &mut sessions).await;
     }
     #[cfg(not(target_os = "linux"))]
     {
-        relay_ss2022_udp_simple(socket, auth, dns, inbound_tag, &mut sessions).await;
+        relay_ss2022_udp_simple(socket, auth, dispatcher, inbound_tag, &mut sessions).await;
     }
 }
 
@@ -348,13 +576,19 @@ pub async fn relay_ss2022_udp(
 async fn relay_ss2022_udp_simple(
     socket: Arc<UdpSocket>,
     auth: Arc<Ss2022AuthStore>,
-    dns: Option<Arc<DnsModule>>,
+    dispatcher: Arc<dyn Dispatcher>,
     inbound_tag: Arc<str>,
-    sessions: &mut HashMap<u64, SessionEntry>,
+    sessions: &mut SessionTable,
 ) {
     let mut buf = vec![0u8; 65535];
+    let mut reap = tokio::time::interval(Duration::from_secs(1));
+    reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let (n, client_addr) = match socket.recv_from(&mut buf).await {
+        let received = tokio::select! {
+            packet = socket.recv_from(&mut buf) => packet,
+            _ = reap.tick() => { sessions.expire(Instant::now()); continue; }
+        };
+        let (n, client_addr) = match received {
             Ok(v) => v,
             Err(e) => {
                 warn!(error = %e, "SS2022 UDP recv error");
@@ -367,7 +601,7 @@ async fn relay_ss2022_udp_simple(
             sessions,
             &buf[..n],
             client_addr,
-            dns.as_deref(),
+            &dispatcher,
             inbound_tag.as_ref(),
         )
         .await;
@@ -379,9 +613,9 @@ async fn relay_ss2022_udp_simple(
 async fn relay_ss2022_udp_batch(
     socket: Arc<UdpSocket>,
     auth: Arc<Ss2022AuthStore>,
-    dns: Option<Arc<DnsModule>>,
+    dispatcher: Arc<dyn Dispatcher>,
     inbound_tag: Arc<str>,
-    sessions: &mut HashMap<u64, SessionEntry>,
+    sessions: &mut SessionTable,
 ) {
     use std::os::unix::io::AsRawFd;
 
@@ -396,9 +630,15 @@ async fn relay_ss2022_udp_batch(
     // iovecs/mmsghdr (non-Send, contain raw ptrs) stay inside the sync try_io closure.
     let mut results: Vec<(usize, SocketAddr)> = Vec::with_capacity(RECV_BATCH);
 
+    let mut reap = tokio::time::interval(Duration::from_secs(1));
+    reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        // Wait until the socket is readable (Tokio wakes us on I/O readiness).
-        if socket.readable().await.is_err() {
+        // Wait for packet readiness or periodic state/task expiry.
+        let ready = tokio::select! {
+            ready = socket.readable() => ready,
+            _ = reap.tick() => { sessions.expire(Instant::now()); continue; }
+        };
+        if ready.is_err() {
             break;
         }
 
@@ -467,7 +707,7 @@ async fn relay_ss2022_udp_batch(
                 sessions,
                 &data[i][..*n],
                 *client_addr,
-                dns.as_deref(),
+                &dispatcher,
                 inbound_tag.as_ref(),
             )
             .await;
@@ -500,228 +740,101 @@ fn sockaddr_to_socketaddr(storage: &libc::sockaddr_storage, _len: libc::socklen_
 async fn process_ss2022_packet(
     socket: &Arc<UdpSocket>,
     auth: &Arc<Ss2022AuthStore>,
-    sessions: &mut HashMap<u64, SessionEntry>,
+    sessions: &mut SessionTable,
     buf: &[u8],
     client_addr: SocketAddr,
-    dns: Option<&DnsModule>,
+    dispatcher: &Arc<dyn Dispatcher>,
     inbound_tag: &str,
 ) {
     let Some(auth_state) = auth.load() else {
         warn!("SS2022 UDP auth store is empty");
         return;
     };
-    let user = auth_state.user.as_deref();
-    let (client_session_id, _packet_id, dest, payload) =
+    let (client_session_id, packet_id, dest, payload) =
         match decode_client_packet(buf, &auth_state.psk) {
-            Ok(v) => v,
-            Err(e) => {
-                debug!(source = %client_addr, error = %e, "SS2022 UDP decode failed");
+            Ok(packet) => packet,
+            Err(error) => {
+                debug!(source = %client_addr, %error, "SS2022 UDP decode failed");
                 return;
             }
         };
-
-    debug!(
-        source = %client_addr,
-        dest = %dest,
-        session = %client_session_id,
-        "SS2022 UDP relay"
-    );
-
-    if payload.is_empty() {
-        return;
-    }
-
-    if sessions.len() >= MAX_SESSIONS {
-        // Evict sessions idle for longer than UDP_SESSION_IDLE first.
-        let cutoff = Instant::now() - UDP_SESSION_IDLE;
-        sessions.retain(|_, e| e.last_used > cutoff);
-        // If still crowded, evict the oldest quarter to avoid a thundering-herd
-        // reset that tears down all live sessions at once.
-        if sessions.len() >= MAX_SESSIONS * 3 / 4 {
-            let mut by_age: Vec<(u64, Instant)> =
-                sessions.iter().map(|(k, e)| (*k, e.last_used)).collect();
-            by_age.sort_unstable_by_key(|(_, t)| *t);
-            for (k, _) in by_age.into_iter().take(MAX_SESSIONS / 4) {
-                sessions.remove(&k);
-            }
-        }
-    }
-
-    let entry = if let Some(e) = sessions.get_mut(&client_session_id) {
-        *e.client_addr.lock() = client_addr;
-        e.last_used = Instant::now();
-        e
-    } else {
-        let upstream_sock = match UdpSocket::bind("0.0.0.0:0").await {
-            Ok(s) => Arc::new(s),
-            Err(e) => {
-                warn!(error = %e, "SS2022 UDP upstream bind failed");
-                return;
-            }
-        };
-        let client_addr_shared = Arc::new(Mutex::new(client_addr));
-        let session = ServerUdpSession::new(&auth_state.psk, client_session_id);
-
-        spawn_reply_task(
-            Arc::clone(&upstream_sock),
-            Arc::clone(socket),
-            auth_state.psk,
-            session.server_session_id,
-            session.client_session_id,
-            session.session_key,
-            Arc::clone(&client_addr_shared),
-            Arc::from(inbound_tag),
-            user.map(Arc::from),
-        );
-
-        sessions.insert(
-            client_session_id,
-            SessionEntry {
-                upstream_sock,
-                client_addr: client_addr_shared,
-                last_used: Instant::now(),
-            },
-        );
-        sessions.get_mut(&client_session_id).unwrap()
-    };
-
-    let upstream = match resolve_udp_dest(&dest, dns).await {
-        Ok(a) => a,
-        Err(e) => {
-            warn!(dest = %dest, error = %e, "SS2022 UDP DNS failed");
+    let key = (auth_state.psk, client_session_id);
+    sessions.expire(Instant::now());
+    if !sessions.entries.contains_key(&key) {
+        if sessions.entries.len() >= MAX_SESSIONS {
             return;
         }
-    };
-
-    wait_for_user_write_budget(user, UserBandwidthDirection::Upload, payload.len()).await;
-    if let Err(e) = entry.upstream_sock.send_to(&payload, upstream).await {
-        warn!(error = %e, "SS2022 UDP upstream send failed");
-    } else {
-        runtime_stats::record_relay_traffic(inbound_tag, user, payload.len() as u64, 0);
+        sessions.entries.insert(
+            key,
+            SessionEntry::new(
+                socket.clone(),
+                auth_state.psk,
+                client_session_id,
+                client_addr,
+                auth_state.user.clone(),
+            ),
+        );
     }
-}
-
-/// Spawn the per-session upstream reply loop.
-///
-/// Loops over `recv_from` on the upstream socket. For each reply the source
-/// address is used as the SS2022 destination field (the address the client
-/// originally targeted). Exits after `UDP_SESSION_IDLE` seconds of silence.
-#[allow(clippy::too_many_arguments)]
-fn spawn_reply_task(
-    upstream: Arc<UdpSocket>,
-    client_sock: Arc<UdpSocket>,
-    psk: [u8; 32],
-    server_session_id: u64,
-    client_session_id: u64,
-    session_key: [u8; 32],
-    client_addr: Arc<Mutex<SocketAddr>>,
-    inbound_tag: Arc<str>,
-    user: Option<Arc<str>>,
-) {
-    tokio::spawn(async move {
-        // Pre-allocate all buffers once — zero heap churn per reply packet.
-        let mut rbuf = vec![0u8; 65535];
-        let mut encode_scratch = Vec::with_capacity(256);
-        let mut pkt_out = Vec::with_capacity(512);
-        let proxy_session = ServerUdpSession {
-            server_session_id,
-            client_session_id,
-            session_key,
+    let entry = sessions.entries.get_mut(&key).unwrap();
+    // Mark before admission/routing failures. Replay must never roam or refresh.
+    if !entry.replay.accept(packet_id) {
+        return;
+    }
+    *entry.client_addr.lock() = client_addr;
+    *entry.last_used.lock() = Instant::now();
+    *entry.identity.lock() = RoutingIdentity {
+        source: client_addr,
+        user: auth_state.user.clone(),
+    };
+    entry.expire_flows();
+    let Ok(reservation) = sessions
+        .pending_bytes
+        .clone()
+        .try_acquire_many_owned(payload.len().max(1) as u32)
+    else {
+        return;
+    };
+    if !entry.flows.contains_key(&dest) {
+        if entry.flows.len() >= MAX_FLOWS {
+            return;
+        }
+        let Ok(slot) = sessions.flow_slots.clone().try_acquire_owned() else {
+            return;
         };
-        let mut server_packet_id: u64 = 0;
-
-        // Single pinned sleep future, reset on each received packet.
-        // This avoids re-arming a new timer on every recv_from call.
-        let sleep = tokio::time::sleep(UDP_SESSION_IDLE);
-        tokio::pin!(sleep);
-
-        loop {
-            let recv_result = tokio::select! {
-                biased;
-                r = upstream.recv_from(&mut rbuf) => r,
-                _ = &mut sleep => break, // idle timeout — session expired
-            };
-            let (rn, upstream_src) = match recv_result {
-                Ok(v) => v,
-                Err(_) => break,
-            };
-            sleep
-                .as_mut()
-                .reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
-
-            if rn == 0 {
-                continue;
-            }
-
-            // The source address of the upstream reply IS the destination the
-            // client originally targeted; use it in the SS2022 reply header.
-            let reply_dest = match upstream_src {
-                SocketAddr::V4(a) => Address::Ipv4(*a.ip(), upstream_src.port()),
-                SocketAddr::V6(a) => match a.ip().to_ipv4_mapped() {
-                    Some(v4) => Address::Ipv4(v4, upstream_src.port()),
-                    None => Address::Ipv6(*a.ip(), upstream_src.port()),
-                },
-            };
-
-            let pkt_id = server_packet_id;
-            server_packet_id += 1;
-            let addr = *client_addr.lock();
-            match encode_server_packet_into(
-                &psk,
-                &proxy_session,
-                pkt_id,
-                &reply_dest,
-                &rbuf[..rn],
-                &mut encode_scratch,
-                &mut pkt_out,
-            ) {
-                Ok(()) => {
-                    wait_for_user_write_budget(
-                        user.as_deref(),
-                        UserBandwidthDirection::Download,
-                        rn,
-                    )
-                    .await;
-                    if let Err(e) = client_sock.send_to(&pkt_out, addr).await {
-                        warn!(error = %e, "SS2022 UDP reply send failed");
-                    } else {
-                        runtime_stats::record_relay_traffic(
-                            inbound_tag.as_ref(),
-                            user.as_deref(),
-                            0,
-                            rn as u64,
-                        );
-                    }
-                }
-                Err(e) => {
-                    warn!(error = %e, "SS2022 UDP encode reply failed");
-                }
-            }
-        }
+        let (tx, rx) = mpsc::channel(FLOW_QUEUE);
+        let activity = Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
+        let context = Context {
+            source: Some(client_addr),
+            inbound_tag: Arc::from(inbound_tag),
+            user: auth_state.user.clone(),
+            ..Context::default()
+        };
+        let dispatcher = dispatcher.clone();
+        let destination = dest.clone();
+        let sink: Arc<dyn UdpReplySink> = Arc::new(FlowReplySink {
+            inner: entry.replies.clone(),
+            _slot: slot,
+        });
+        let worker_activity = activity.clone();
+        let task = tokio::spawn(async move {
+            routed_worker(dispatcher, context, destination, sink, rx, worker_activity).await;
+        });
+        entry.flows.insert(
+            dest.clone(),
+            Flow {
+                packets: tx,
+                task,
+                activity,
+            },
+        );
+    }
+    let flow = entry.flows.get(&dest).unwrap();
+    let payload = Bytes::from_owner(ReservedPayload {
+        payload,
+        _permit: reservation,
     });
-}
-
-async fn resolve_udp_dest(
-    dest: &Address,
-    dns: Option<&DnsModule>,
-) -> Result<SocketAddr, ProxyError> {
-    match dest {
-        Address::Ipv4(ip, port) => Ok(SocketAddr::new(IpAddr::V4(*ip), *port)),
-        Address::Ipv6(ip, port) => Ok(SocketAddr::new(IpAddr::V6(*ip), *port)),
-        Address::Domain(name, port) => {
-            if let Some(dns) = dns {
-                let ip = dns.resolve(name).await?.into_iter().next().ok_or_else(|| {
-                    ProxyError::DnsResolutionFailed(format!("{name}: no records"))
-                })?;
-                return Ok(SocketAddr::new(ip, *port));
-            }
-            let mut addrs = tokio::net::lookup_host((name.as_str(), *port))
-                .await
-                .map_err(|e| ProxyError::DnsResolutionFailed(format!("{name}: {e}")))?;
-            addrs
-                .next()
-                .ok_or_else(|| ProxyError::DnsResolutionFailed(name.clone()))
-        }
+    if flow.packets.try_send(payload).is_ok() {
+        *flow.activity.lock().unwrap() = tokio::time::Instant::now();
     }
 }
 
@@ -729,6 +842,38 @@ async fn resolve_udp_dest(
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+    fn direct_dispatcher() -> Arc<dyn Dispatcher> {
+        use blackwire_app::{
+            dispatcher::DefaultDispatcher,
+            router::{Route, Router, RoutingContext},
+        };
+        struct Direct;
+        impl Router for Direct {
+            fn pick_route_match(&self, _: &RoutingContext<'_>) -> (Route, bool) {
+                (
+                    Route {
+                        outbound_tag: Arc::from("direct"),
+                    },
+                    true,
+                )
+            }
+        }
+        static DISPATCHER: std::sync::OnceLock<Arc<dyn Dispatcher>> = std::sync::OnceLock::new();
+        DISPATCHER
+            .get_or_init(|| {
+                DefaultDispatcher::new(
+                    Arc::new(Direct),
+                    [(
+                        "direct".into(),
+                        crate::freedom::FreedomOutbound::new("direct")
+                            as Arc<dyn blackwire_app::features::OutboundHandler>,
+                    )]
+                    .into_iter()
+                    .collect(),
+                )
+            })
+            .clone()
+    }
 
     fn test_psk() -> [u8; 32] {
         *blake3::hash(b"test-password").as_bytes()
@@ -759,4 +904,355 @@ mod tests {
         assert_eq!(server_session_id, session.server_session_id);
         assert_ne!(server_session_id, client_session_id);
     }
+    async fn local_socket() -> UdpSocket {
+        UdpSocket::bind("127.0.0.1:0").await.unwrap()
+    }
+
+    fn auth_store() -> Arc<Ss2022AuthStore> {
+        let auth = Ss2022AuthStore::new();
+        auth.replace_password("test-password", None::<Arc<str>>);
+        auth
+    }
+
+    async fn receive(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
+        let mut buf = vec![0; 65535];
+        let (size, peer) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        buf.truncate(size);
+        (buf, peer)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_request(
+        listener: &Arc<UdpSocket>,
+        auth: &Arc<Ss2022AuthStore>,
+        table: &mut SessionTable,
+        client: &UdpSocket,
+        session: u64,
+        packet: u64,
+        destination: SocketAddr,
+        payload: &[u8],
+    ) {
+        let address = match destination {
+            SocketAddr::V4(a) => Address::Ipv4(*a.ip(), a.port()),
+            SocketAddr::V6(a) => Address::Ipv6(*a.ip(), a.port()),
+        };
+        let wire = encode_client_packet(
+            &auth.load().unwrap().psk,
+            session,
+            packet,
+            &address,
+            payload,
+        )
+        .unwrap();
+        process_ss2022_packet(
+            listener,
+            auth,
+            table,
+            &wire,
+            client.local_addr().unwrap(),
+            &direct_dispatcher(),
+            "test",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inbound_replay_roaming_empty_and_cleanup() {
+        let listener = Arc::new(local_socket().await);
+        let auth = auth_store();
+        let psk = auth.load().unwrap().psk;
+        let mut table = SessionTable::default();
+        let upstream = local_socket().await;
+        let client_a = local_socket().await;
+        let client_b = local_socket().await;
+        let destination = upstream.local_addr().unwrap();
+        for (packet, client, payload) in [
+            (0, &client_a, &b"first"[..]),
+            (2, &client_a, &b"second"[..]),
+            (1, &client_b, &b""[..]),
+        ] {
+            send_request(
+                &listener,
+                &auth,
+                &mut table,
+                client,
+                42,
+                packet,
+                destination,
+                payload,
+            )
+            .await;
+            let (received, peer) = receive(&upstream).await;
+            assert_eq!(received, payload);
+            if packet == 0 {
+                upstream.send_to(b"reply", peer).await.unwrap();
+                let (wire, _) = receive(&client_a).await;
+                assert_eq!(
+                    decode_server_response(&wire, &psk).unwrap().payload,
+                    b"reply"
+                );
+            } else if packet == 1 {
+                upstream.send_to(b"", peer).await.unwrap();
+                let (wire, _) = receive(&client_b).await;
+                let reply = decode_server_response(&wire, &psk).unwrap();
+                assert!(reply.payload.is_empty());
+                assert_eq!(reply.packet_id, 1);
+                assert_eq!(reply.client_session_id, 42);
+            }
+        }
+        let key = (psk, 42);
+        let previous_activity = *table.entries[&key].last_used.lock();
+        send_request(
+            &listener,
+            &auth,
+            &mut table,
+            &client_a,
+            42,
+            1,
+            destination,
+            b"replay",
+        )
+        .await;
+        assert_eq!(
+            *table.entries[&key].client_addr.lock(),
+            client_b.local_addr().unwrap()
+        );
+        assert_eq!(*table.entries[&key].last_used.lock(), previous_activity);
+        let mut buf = [0; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), upstream.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+        let slots = table.flow_slots.clone();
+        assert_eq!(slots.available_permits(), MAX_ROUTED_FLOWS - 1);
+        let now = Instant::now();
+        *table.entries[&key].last_used.lock() = now - Duration::from_secs(59);
+        table.expire(now);
+        assert_eq!(table.entries.len(), 1);
+        *table.entries[&key].last_used.lock() = now - Duration::from_secs(60);
+        table.expire(now);
+        assert!(table.entries.is_empty());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while slots.available_permits() != MAX_ROUTED_FLOWS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn inbound_mixed_ipv4_ipv6_share_server_session_and_unique_reply_ids() {
+        let listener = Arc::new(local_socket().await);
+        let auth = auth_store();
+        let psk = auth.load().unwrap().psk;
+        let client = local_socket().await;
+        let upstream4 = local_socket().await;
+        let upstream6 = UdpSocket::bind("[::1]:0").await.unwrap();
+        let mut table = SessionTable::default();
+        let mut server_session = None;
+        for (packet, upstream) in [(0, &upstream4), (1, &upstream6)] {
+            let destination = upstream.local_addr().unwrap();
+            send_request(
+                &listener,
+                &auth,
+                &mut table,
+                &client,
+                43,
+                packet,
+                destination,
+                b"mixed",
+            )
+            .await;
+            let (request, peer) = receive(upstream).await;
+            assert_eq!(request, b"mixed");
+            upstream.send_to(b"response", peer).await.unwrap();
+            let (wire, _) = receive(&client).await;
+            let reply = decode_server_response(&wire, &psk).unwrap();
+            let expected = match destination {
+                SocketAddr::V4(a) => Address::Ipv4(*a.ip(), a.port()),
+                SocketAddr::V6(a) => Address::Ipv6(*a.ip(), a.port()),
+            };
+            assert_eq!(reply.source, expected);
+            assert_eq!(reply.packet_id, packet);
+            assert_eq!(
+                *server_session.get_or_insert(reply.server_session_id),
+                reply.server_session_id
+            );
+        }
+        assert_eq!(table.entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_inbound_packets_do_not_consume_replay_state() {
+        let listener = Arc::new(local_socket().await);
+        let auth = auth_store();
+        let psk = auth.load().unwrap().psk;
+        let client = local_socket().await;
+        let upstream = local_socket().await;
+        let destination = upstream.local_addr().unwrap();
+        let address = Address::Ipv4(Ipv4Addr::LOCALHOST, destination.port());
+        let valid = encode_client_packet(&psk, 44, 0, &address, b"valid").unwrap();
+        let header = decrypt_separate_header(&psk, &valid).unwrap();
+        let cipher = session_cipher(&derive_session_key(&psk, &44u64.to_be_bytes()));
+        let plaintext = cipher
+            .decrypt(GenericArray::from_slice(&aead_nonce(&header)), &valid[16..])
+            .unwrap();
+        let mut table = SessionTable::default();
+        for kind in 0..5 {
+            let mut body = plaintext.clone();
+            match kind {
+                0 => body[0] = TYPE_SERVER,
+                1 => body[1..9].fill(0),
+                2 => body[9..11].fill(255),
+                3 => body[11] = 0xff,
+                _ => {}
+            }
+            let mut wire = valid[..16].to_vec();
+            wire.extend(
+                cipher
+                    .encrypt(
+                        GenericArray::from_slice(&aead_nonce(&header)),
+                        body.as_slice(),
+                    )
+                    .unwrap(),
+            );
+            if kind == 4 {
+                *wire.last_mut().unwrap() ^= 1;
+            }
+            process_ss2022_packet(
+                &listener,
+                &auth,
+                &mut table,
+                &wire,
+                client.local_addr().unwrap(),
+                &direct_dispatcher(),
+                "test",
+            )
+            .await;
+            assert!(table.entries.is_empty());
+        }
+        process_ss2022_packet(
+            &listener,
+            &auth,
+            &mut table,
+            &valid,
+            client.local_addr().unwrap(),
+            &direct_dispatcher(),
+            "test",
+        )
+        .await;
+        assert_eq!(receive(&upstream).await.0, b"valid");
+    }
+
+    #[tokio::test]
+    async fn capacity_preserves_recent_replay_state_and_expired_slots_reopen() {
+        let listener = Arc::new(local_socket().await);
+        let auth = auth_store();
+        let psk = auth.load().unwrap().psk;
+        let client = local_socket().await;
+        let upstream = local_socket().await;
+        let mut table = SessionTable::default();
+        for id in 0..MAX_SESSIONS as u64 {
+            table.entries.insert(
+                (psk, id),
+                SessionEntry::new(
+                    listener.clone(),
+                    psk,
+                    id,
+                    client.local_addr().unwrap(),
+                    None,
+                ),
+            );
+        }
+        let new_id = MAX_SESSIONS as u64;
+        let destination = upstream.local_addr().unwrap();
+        send_request(
+            &listener,
+            &auth,
+            &mut table,
+            &client,
+            new_id,
+            0,
+            destination,
+            b"blocked",
+        )
+        .await;
+        assert_eq!(table.entries.len(), MAX_SESSIONS);
+        assert!(!table.entries.contains_key(&(psk, new_id)));
+        send_request(
+            &listener,
+            &auth,
+            &mut table,
+            &client,
+            0,
+            0,
+            destination,
+            b"existing",
+        )
+        .await;
+        assert_eq!(receive(&upstream).await.0, b"existing");
+        *table.entries[&(psk, 1)].last_used.lock() = Instant::now() - Duration::from_secs(60);
+        send_request(
+            &listener,
+            &auth,
+            &mut table,
+            &client,
+            new_id,
+            0,
+            destination,
+            b"admitted",
+        )
+        .await;
+        assert_eq!(receive(&upstream).await.0, b"admitted");
+        assert_eq!(table.entries.len(), MAX_SESSIONS);
+        assert!(!table.entries.contains_key(&(psk, 1)));
+        assert!(table.entries.contains_key(&(psk, new_id)));
+    }
+
+    #[tokio::test]
+    async fn relay_cancellation_aborts_owned_reply_tasks() {
+        let listener = Arc::new(local_socket().await);
+        let listener_address = listener.local_addr().unwrap();
+        let weak_listener = Arc::downgrade(&listener);
+        let auth = auth_store();
+        let psk = auth.load().unwrap().psk;
+        let relay = tokio::spawn(relay_ss2022_udp(
+            listener,
+            auth,
+            direct_dispatcher(),
+            Arc::from("test"),
+        ));
+        let client = local_socket().await;
+        let upstream = local_socket().await;
+        let wire = encode_client_packet(
+            &psk,
+            45,
+            0,
+            &Address::Ipv4(Ipv4Addr::LOCALHOST, upstream.local_addr().unwrap().port()),
+            b"start",
+        )
+        .unwrap();
+        client.send_to(&wire, listener_address).await.unwrap();
+        assert_eq!(receive(&upstream).await.0, b"start");
+        relay.abort();
+        assert!(relay.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while weak_listener.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // No detached worker keeps the listener bound after cancellation.
+        UdpSocket::bind(listener_address).await.unwrap();
+    }
 }
+
+#[cfg(test)]
+#[path = "udp_routing_tests.rs"]
+mod routing_tests;

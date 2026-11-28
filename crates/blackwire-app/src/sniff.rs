@@ -34,7 +34,13 @@ pub async fn sniff_stream(
     mut stream: BoxedStream,
     config: &SniffingConfig,
 ) -> Result<(BoxedStream, SniffResult), ProxyError> {
-    if !config.enabled || config.metadata_only {
+    if !config.enabled
+        || config.metadata_only
+        || !config
+            .dest_override
+            .iter()
+            .any(|p| p == "http" || p == "tls")
+    {
         return Ok((stream, SniffResult::default()));
     }
 
@@ -56,6 +62,9 @@ pub async fn sniff_stream(
 
 /// Analyze buffered bytes without consuming the stream.
 pub fn analyze_peek(peek: &[u8], config: &SniffingConfig) -> SniffResult {
+    if !config.enabled || config.metadata_only {
+        return SniffResult::default();
+    }
     let want_http = config.dest_override.iter().any(|p| p == "http");
     let want_tls = config.dest_override.iter().any(|p| p == "tls");
 
@@ -88,18 +97,16 @@ pub fn apply_dest_override(dest: Address, sniff: &SniffResult, config: &Sniffing
     let Some(domain) = sniff.domain.as_ref() else {
         return dest;
     };
+    let Some(protocol) = sniff.protocol.as_deref() else {
+        return dest;
+    };
+    if !matches!(protocol, "http" | "tls" | "fakedns" | "quic")
+        || !config.dest_override.iter().any(|p| p == protocol)
+    {
+        return dest;
+    }
     match dest {
-        Address::Ipv4(_, port) | Address::Ipv6(_, port) => {
-            if config
-                .dest_override
-                .iter()
-                .any(|p| p == "http" || p == "tls" || p == "fakedns")
-            {
-                Address::Domain(domain.clone(), port)
-            } else {
-                dest
-            }
-        }
+        Address::Ipv4(_, port) | Address::Ipv6(_, port) => Address::Domain(domain.clone(), port),
         other => other,
     }
 }
@@ -158,6 +165,15 @@ fn tls_sni(data: &[u8]) -> Option<String> {
         return None;
     }
 
+    // Restrict parsing to the declared record and ClientHello boundaries so
+    // bytes from subsequent records cannot become routing metadata.
+    let record_end = 5 + u16::from_be_bytes([data[3], data[4]]) as usize;
+    let data = data.get(..record_end)?;
+    let header = data.get(5..9)?;
+    let handshake_len =
+        ((header[1] as usize) << 16) | ((header[2] as usize) << 8) | header[3] as usize;
+    let data = data.get(..9 + handshake_len)?;
+
     // Jump past the 5-byte TLS record header into the Handshake message body.
     let mut pos = 5usize;
     if pos >= data.len() {
@@ -215,14 +231,17 @@ fn tls_sni(data: &[u8]) -> Option<String> {
     // Extensions are where SNI, ALPN, key_share, and other TLS 1.3 features live.
     let ext_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
     pos += 2; // move past the 2-byte extensions-length field
-    let end = pos.saturating_add(ext_len);
+    let end = pos.checked_add(ext_len)?;
+    if end > data.len() {
+        return None;
+    }
 
     // Walk each extension. Each entry is: type(2) + length(2) + data.
     while pos + 4 <= end.min(data.len()) {
         let etype = u16::from_be_bytes([data[pos], data[pos + 1]]);
         let elen = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
         pos += 4; // move past extension type and length fields
-        if pos + elen > data.len() {
+        if pos + elen > end {
             break;
         }
 
@@ -231,7 +250,8 @@ fn tls_sni(data: &[u8]) -> Option<String> {
         // name_type == 0 means "host_name" (the only defined type).
         if etype == 0 && elen > 5 && data[pos + 2] == 0 {
             let name_len = u16::from_be_bytes([data[pos + 3], data[pos + 4]]) as usize;
-            if pos + 5 + name_len <= data.len() {
+            let list_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+            if list_len + 2 == elen && name_len > 0 && 3 + name_len <= list_len {
                 // The SNI hostname is plain ASCII bytes (no null terminator).
                 // Convert to a Rust String — if it is not valid UTF-8, return None.
                 return std::str::from_utf8(&data[pos + 5..pos + 5 + name_len])
@@ -296,6 +316,23 @@ fn http_host(data: &[u8]) -> Option<String> {
     None
 }
 
+#[path = "sniff/quic.rs"]
+mod quic;
+
+/// Inspect a datagram without consuming or changing its bytes.
+pub fn analyze_datagram(payload: &[u8], config: &SniffingConfig) -> SniffResult {
+    if !config.enabled
+        || config.metadata_only
+        || !config
+            .dest_override
+            .iter()
+            .any(|protocol| protocol == "quic")
+    {
+        return SniffResult::default();
+    }
+    quic::sniff(payload).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +393,115 @@ mod tests {
         let result = analyze_peek(&client_hello_with_session_id_sni("example.com"), &config);
         assert_eq!(result.protocol.as_deref(), Some("tls"));
         assert_eq!(result.domain.as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn buffered_analysis_honors_disabled_and_metadata_only() {
+        let payload = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        for (enabled, metadata_only) in [(false, false), (true, true)] {
+            let config = SniffingConfig {
+                enabled,
+                metadata_only,
+                dest_override: vec!["http".into()],
+                ..Default::default()
+            };
+            let result = analyze_peek(payload, &config);
+            assert!(result.protocol.is_none());
+            assert!(result.domain.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_only_and_fakedns_only_never_poll_stream() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+        for (metadata_only, protocols) in [
+            (true, vec!["http".into()]),
+            (false, vec!["fakedns".into()]),
+            (false, vec!["quic".into()]),
+        ] {
+            let (_peer, stream) = tokio::io::duplex(64);
+            let config = SniffingConfig {
+                enabled: true,
+                metadata_only,
+                dest_override: protocols,
+                ..Default::default()
+            };
+            let mut sniff = Box::pin(sniff_stream(Box::new(stream), &config));
+            let result = poll_fn(|cx| match sniff.as_mut().poll(cx) {
+                Poll::Ready(result) => Poll::Ready(Some(result)),
+                Poll::Pending => Poll::Ready(None),
+            })
+            .await
+            .expect("metadata sniffing must complete without awaiting bytes")
+            .unwrap();
+            assert!(result.1.domain.is_none());
+            assert!((*result.0).as_any().is::<tokio::io::DuplexStream>());
+        }
+    }
+
+    #[tokio::test]
+    async fn content_sniffing_replays_all_bytes_and_allows_reverse_writes() {
+        use tokio::io::AsyncWriteExt;
+        let config = SniffingConfig {
+            enabled: true,
+            dest_override: vec!["http".into(), "tls".into()],
+            ..Default::default()
+        };
+        for payload in [
+            b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\nbody".to_vec(),
+            client_hello_with_session_id_sni("example.com"),
+            b"unrecognized payload".to_vec(),
+        ] {
+            let (mut peer, stream) = tokio::io::duplex(1024);
+            peer.write_all(&payload).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let (mut stream, result) = sniff_stream(Box::new(stream), &config).await.unwrap();
+            if payload != b"unrecognized payload" {
+                assert_eq!(result.domain.as_deref(), Some("example.com"));
+            }
+            let mut replayed = Vec::new();
+            stream.read_to_end(&mut replayed).await.unwrap();
+            assert_eq!(replayed, payload);
+            stream.write_all(b"response").await.unwrap();
+            let mut response = [0; 8];
+            peer.read_exact(&mut response).await.unwrap();
+            assert_eq!(&response, b"response");
+        }
+    }
+
+    #[test]
+    fn destination_override_requires_matching_protocol() {
+        let dest = Address::Ipv4("192.0.2.1".parse().unwrap(), 443);
+        let config = SniffingConfig {
+            enabled: true,
+            dest_override: vec!["http".into()],
+            ..Default::default()
+        };
+        for protocol in [None, Some("tls".into()), Some("quic".into())] {
+            let sniff = SniffResult {
+                protocol,
+                domain: Some("example.com".into()),
+            };
+            assert_eq!(apply_dest_override(dest.clone(), &sniff, &config), dest);
+        }
+    }
+
+    #[test]
+    fn tls_sni_rejects_names_outside_declared_lengths() {
+        let valid = client_hello_with_session_id_sni("example.com");
+        // Header, handshake, extension block, SNI extension, list, and name lengths.
+        for (offset, width) in [(3, 2), (6, 3), (82, 2), (86, 2), (88, 2)] {
+            let mut invalid = valid.clone();
+            invalid[offset..offset + width].fill(0);
+            assert!(
+                tls_sni(&invalid).is_none(),
+                "accepted invalid length at {offset}"
+            );
+        }
+        for end in 0..valid.len() {
+            assert!(tls_sni(&valid[..end]).is_none());
+        }
     }
 
     #[tokio::test]

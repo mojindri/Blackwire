@@ -36,3 +36,12 @@ pub use data_plane::{
 pub use instance::Instance;
 /// Hot-reload handles for atomic state swaps and prepared instance handover.
 pub use reload::{inbound_listener_changes, requires_instance_handover, ReloadState};
+
+#[cfg(test)]
+mod vless_udp_tests;
+
+#[cfg(test)]
+mod quic_udp_pool_tests;
+
+#[cfg(test)]
+mod udp_external_tests;

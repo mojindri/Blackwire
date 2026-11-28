@@ -128,8 +128,6 @@ pub struct TrojanInbound {
     /// Shared auth token store refreshed in place on config reload.
     auth: Arc<TrojanAuthStore>,
 
-    /// DNS module for UDP relay domain resolution.
-    dns: Option<Arc<DnsModule>>,
     /// Optional limit for reading and authenticating the Trojan request header.
     handshake_timeout: Option<Duration>,
     /// Optional authenticated per-user connection limiter.
@@ -142,7 +140,7 @@ impl TrojanInbound {
     /// # Arguments
     /// * `tag`       — unique inbound tag from config
     /// * `passwords` — list of accepted Trojan passwords
-    /// * `dns`       — optional DNS module for UDP relay resolution
+    /// * `dns`       — retained for constructor compatibility; UDP uses dispatcher DNS
     pub fn new(
         tag: impl Into<Arc<str>>,
         passwords: &[String],
@@ -174,14 +172,13 @@ impl TrojanInbound {
     pub fn new_with_auth_store(
         tag: impl Into<Arc<str>>,
         auth: Arc<TrojanAuthStore>,
-        dns: Option<Arc<DnsModule>>,
+        _dns: Option<Arc<DnsModule>>,
         handshake_timeout: Option<Duration>,
         user_limiter: Option<Arc<UserConnectionLimiter>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             tag: tag.into(),
             auth,
-            dns,
             handshake_timeout,
             user_limiter,
         })
@@ -258,14 +255,13 @@ impl InboundHandler for TrojanInbound {
             None
         };
 
-        if is_trojan_udp_associate(&request) {
-            return relay_trojan_udp(stream, self.dns.clone(), self.tag.clone(), user).await;
-        }
-
         let ctx = match user {
             Some(user) => Context::new(self.tag.clone(), source).with_user(user),
             None => Context::new(self.tag.clone(), source),
         };
+        if is_trojan_udp_associate(&request) {
+            return relay_trojan_udp(stream, ctx, dispatcher).await;
+        }
         dispatcher.dispatch(ctx, request.dest, stream).await
     }
 }

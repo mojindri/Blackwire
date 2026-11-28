@@ -1,0 +1,98 @@
+{
+  "baseline": {
+    "quinn_proto_version": "0.11.14",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "crate_revision": {
+      "git": {
+        "sha1": "2c315aa7f9c2a6c1db87f8f51f40623a427c78fd"
+      },
+      "path_in_vcs": "quinn-proto"
+    },
+    "packet_threshold": 3,
+    "workspace_snapshot": "/private/tmp/blackwire-quinn-loss-20261011/workspace",
+    "dependency_versions_unchanged": true,
+    "time_threshold": 1.125,
+    "binary_sha256": "d49da31e235500eadab15c842eae891eefe3c5e0d9b90c4abd72b614bae1f0dd"
+  },
+  "time2": {
+    "quinn_proto_version": "0.11.14",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "crate_revision": {
+      "git": {
+        "sha1": "2c315aa7f9c2a6c1db87f8f51f40623a427c78fd"
+      },
+      "path_in_vcs": "quinn-proto"
+    },
+    "packet_threshold": 3,
+    "time_threshold": 2.0,
+    "workspace_snapshot": "/private/tmp/blackwire-quinn-time2-20261011/workspace",
+    "dependency_versions_unchanged": true,
+    "binary_sha256": "7ff2987cc4e7ab77fbf869d824dfed0798a1b48b240515cd9a8aa7e4846069ac"
+  },
+  "peer": {
+    "sing-box": {
+      "Path": "github.com/sagernet/sing-box",
+      "Version": "v1.13.13",
+      "Info": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-box/@v/v1.13.13.info",
+      "GoMod": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-box/@v/v1.13.13.mod",
+      "Zip": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-box/@v/v1.13.13.zip",
+      "Dir": "/path/to/user/go/pkg/mod/github.com/sagernet/sing-box@v1.13.13",
+      "Sum": "h1:pkaR7I3E4a3dx/Cln1ReOQRLzrPe33IOTxnM7ogHwLk=",
+      "GoModSum": "h1:PwioRu+Xwn6FUz9iYxgmd27jg3JLIvoSasyxC22vHms=",
+      "Origin": {
+        "VCS": "git",
+        "URL": "https://github.com/sagernet/sing-box",
+        "Hash": "55260b54571e1776d6b8bc278b5bb71327a6a23e",
+        "Ref": "refs/tags/v1.13.13"
+      }
+    },
+    "sing-quic": {
+      "Path": "github.com/sagernet/sing-quic",
+      "Version": "v0.6.1",
+      "Info": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-quic/@v/v0.6.1.info",
+      "GoMod": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-quic/@v/v0.6.1.mod",
+      "Zip": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-quic/@v/v0.6.1.zip",
+      "Dir": "/path/to/user/go/pkg/mod/github.com/sagernet/sing-quic@v0.6.1",
+      "Sum": "h1:lx0tcm99wIA1RkyvILNzRSsMy1k7TTQYIhx71E/WBlw=",
+      "GoModSum": "h1:K5bWvITOm4vE10fwLfrWpw27bCoVJ+tfQ79tOWg+Ko8=",
+      "Origin": {
+        "VCS": "git",
+        "URL": "https://github.com/sagernet/sing-quic",
+        "Hash": "907fec5e8e6b973ff6a06f22b9aae010e17c96b0"
+      }
+    },
+    "quic-go": {
+      "Path": "github.com/sagernet/quic-go",
+      "Version": "v0.59.0-sing-box-mod.4",
+      "Info": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/quic-go/@v/v0.59.0-sing-box-mod.4.info",
+      "GoMod": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/quic-go/@v/v0.59.0-sing-box-mod.4.mod",
+      "Zip": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/quic-go/@v/v0.59.0-sing-box-mod.4.zip",
+      "Dir": "/path/to/user/go/pkg/mod/github.com/sagernet/quic-go@v0.59.0-sing-box-mod.4",
+      "Sum": "h1:6qvrUW79S+CrPwWz6cMePXohgjHoKxLo3c+MDhNwc3o=",
+      "GoModSum": "h1:OqILvS182CyOol5zNNo6bguvOGgXzV459+chpRaUC+4=",
+      "Origin": {
+        "VCS": "git",
+        "URL": "https://github.com/sagernet/quic-go",
+        "Hash": "ccd46abedd39c6f8384b1df8daf42008724958f5"
+      }
+    },
+    "quic-go-selected": {
+      "Path": "github.com/sagernet/quic-go",
+      "Version": "v0.59.0-sing-box-mod.4",
+      "Replace": {
+        "Path": "/private/tmp/blackwire-tuic-request-peer-20261011/quic-go",
+        "Dir": "/private/tmp/blackwire-tuic-request-peer-20261011/quic-go",
+        "GoMod": "/private/tmp/blackwire-tuic-request-peer-20261011/quic-go/go.mod",
+        "GoVersion": "1.24"
+      },
+      "Dir": "/private/tmp/blackwire-tuic-request-peer-20261011/quic-go",
+      "GoMod": "/private/tmp/blackwire-tuic-request-peer-20261011/quic-go/go.mod",
+      "GoVersion": "1.24"
+    }
+  },
+  "coverage": {
+    "project": "Blackwire",
+    "generation": "2026-10-08T21:29:56Z",
+    "scripts": "excluded; direct source fallback"
+  }
+}

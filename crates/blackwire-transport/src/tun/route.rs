@@ -94,6 +94,37 @@ async fn setup_platform_routes(_config: &TunConfig) -> Result<()> {
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 async fn cleanup_platform_routes(_config: &TunConfig) {}
 
+/// Pure command builder shared by install, rollback, cleanup, and tests.
+#[cfg(any(test, target_os = "linux"))]
+fn dns_redirect_args<'a>(
+    program: &'a str,
+    action: &'a str,
+    protocol: &'a str,
+    mark: &'a str,
+    port: &'a str,
+) -> [&'a str; 18] {
+    [
+        program,
+        "-t",
+        "nat",
+        action,
+        "OUTPUT",
+        "-p",
+        protocol,
+        "-m",
+        "mark",
+        "!",
+        "--mark",
+        mark,
+        "--dport",
+        "53",
+        "-j",
+        "REDIRECT",
+        "--to-port",
+        port,
+    ]
+}
+
 /// Applies Linux policy routing and iptables rules that redirect all
 /// non-bypass-marked traffic through the TUN interface.
 ///
@@ -136,47 +167,19 @@ pub async fn setup_routes(
     )
     .await?;
 
-    // ── IPv4: iptables ──────────────────────────────────────────────────────
-    must(
-        &[
-            "iptables",
-            "-t",
-            "nat",
-            "-A",
-            "OUTPUT",
-            "-p",
-            "udp",
-            "--dport",
-            "53",
-            "-j",
-            "REDIRECT",
-            "--to-port",
-            &dns,
-        ],
-        &[
-            "iptables",
-            "-t",
-            "nat",
-            "-D",
-            "OUTPUT",
-            "-p",
-            "udp",
-            "--dport",
-            "53",
-            "-j",
-            "REDIRECT",
-            "--to-port",
-            &dns,
-        ],
-        &mut rb,
-        "iptables: redirect DNS UDP to proxy",
-    )
-    .await?;
+    // DNS bypasses the packet bridge and reaches the shared local listener.
+    // Protected upstream sockets must avoid this redirect to prevent DNS loops.
+    for protocol in ["udp", "tcp"] {
+        must(
+            &dns_redirect_args("iptables", "-A", protocol, &mark, &dns),
+            &dns_redirect_args("iptables", "-D", protocol, &mark, &dns),
+            &mut rb,
+            "iptables: redirect unmarked DNS to local listener",
+        )
+        .await?;
+    }
 
-    // TCP is handled by the packet-level bridge after policy routing sends
-    // packets to the TUN device. Do not REDIRECT here, otherwise the original
-    // TCP stream reaches the local proxy listener before the runtime can parse
-    // the raw packet.
+    // Other TCP traffic uses the packet-level bridge.
 
     // ── IPv6: policy routing (best-effort) ──────────────────────────────────
     try_best_effort(
@@ -195,28 +198,13 @@ pub async fn setup_routes(
     )
     .await;
 
-    // ── IPv6: ip6tables (best-effort) ───────────────────────────────────────
-    try_best_effort(
-        &[
-            "ip6tables",
-            "-t",
-            "nat",
-            "-A",
-            "OUTPUT",
-            "-p",
-            "udp",
-            "--dport",
-            "53",
-            "-j",
-            "REDIRECT",
-            "--to-port",
-            &dns,
-        ],
-        "ip6tables: redirect DNS UDP",
-    )
-    .await;
-
-    // IPv6 TCP follows the same packet-level bridge path.
+    for protocol in ["udp", "tcp"] {
+        try_best_effort(
+            &dns_redirect_args("ip6tables", "-A", protocol, &mark, &dns),
+            "ip6tables: redirect unmarked DNS",
+        )
+        .await;
+    }
 
     info!(%tun_name, "TUN routes installed");
     Ok(())
@@ -232,27 +220,20 @@ pub async fn cleanup_routes(tun_name: &str, bypass_mark: u32, dns_port: u16, red
     let dns = dns_port.to_string();
     let redir = redirect_port.to_string();
 
+    for program in ["iptables", "ip6tables"] {
+        for protocol in ["udp", "tcp"] {
+            if let Err(error) = run(&dns_redirect_args(program, "-D", protocol, &mark, &dns)).await
+            {
+                warn!(%error, program, protocol, "DNS redirect cleanup failed");
+            }
+        }
+    }
     let cmds: &[&[&str]] = &[
         // IPv4
         &[
             "ip", "route", "del", "default", "dev", tun_name, "table", "100",
         ],
         &["ip", "rule", "del", "not", "fwmark", &mark, "lookup", "100"],
-        &[
-            "iptables",
-            "-t",
-            "nat",
-            "-D",
-            "OUTPUT",
-            "-p",
-            "udp",
-            "--dport",
-            "53",
-            "-j",
-            "REDIRECT",
-            "--to-port",
-            &dns,
-        ],
         &[
             "iptables",
             "-t",
@@ -277,21 +258,6 @@ pub async fn cleanup_routes(tun_name: &str, bypass_mark: u32, dns_port: u16, red
         ],
         &[
             "ip", "-6", "rule", "del", "not", "fwmark", &mark, "lookup", "100",
-        ],
-        &[
-            "ip6tables",
-            "-t",
-            "nat",
-            "-D",
-            "OUTPUT",
-            "-p",
-            "udp",
-            "--dport",
-            "53",
-            "-j",
-            "REDIRECT",
-            "--to-port",
-            &dns,
         ],
         &[
             "ip6tables",
@@ -485,6 +451,7 @@ fn build_macos_pf_rules(tun_name: &str, dns_port: u16, redirect_port: u16) -> Re
     Ok(format!(
         "\
 set skip on lo0
+rdr pass on {tun_name} inet proto tcp from any to any port 53 -> 127.0.0.1 port {dns_port}
 rdr pass on {tun_name} inet proto tcp from any to any -> 127.0.0.1 port {redirect_port}
 rdr pass on {tun_name} inet proto udp from any to any port 53 -> 127.0.0.1 port {dns_port}
 "
@@ -786,6 +753,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn linux_dns_redirects_exclude_protected_egress_and_cleanup_matches_install() {
+        for program in ["iptables", "ip6tables"] {
+            for protocol in ["udp", "tcp"] {
+                let add = dns_redirect_args(program, "-A", protocol, "0xff", "5300");
+                let mut remove = dns_redirect_args(program, "-D", protocol, "0xff", "5300");
+                remove[3] = "-A";
+                assert_eq!(add, remove);
+                assert!(add
+                    .windows(5)
+                    .any(|part| part == ["mark", "!", "--mark", "0xff", "--dport"]));
+                assert_eq!(
+                    &add[12..],
+                    &["--dport", "53", "-j", "REDIRECT", "--to-port", "5300"]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn macos_pf_rules_capture_tcp_and_dns_on_utun() {
         let rules = build_macos_pf_rules("utun8", 5300, 7890).unwrap();
 
@@ -795,6 +781,16 @@ mod tests {
         assert!(rules.contains(
             "rdr pass on utun8 inet proto udp from any to any port 53 -> 127.0.0.1 port 5300"
         ));
+        let dns = rules
+            .find("inet proto tcp from any to any port 53 -> 127.0.0.1 port 5300")
+            .unwrap();
+        let generic = rules
+            .find("inet proto tcp from any to any -> 127.0.0.1 port 7890")
+            .unwrap();
+        assert!(
+            dns < generic,
+            "TCP DNS redirect must precede generic TCP interception"
+        );
     }
 
     #[test]

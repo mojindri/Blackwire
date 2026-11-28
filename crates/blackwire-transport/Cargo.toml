@@ -9,6 +9,7 @@ authors.workspace = true
 [features]
 default  = []
 fuzzing  = []
+browser-tls = ["dep:boring2", "dep:tokio-boring2"]
 experimental-fec = ["dep:reed-solomon-erasure", "blackwire-app/experimental-fec"]
 # Enables privileged integration tests that require root / CAP_NET_ADMIN and
 # a Linux host.  Run with:
@@ -20,6 +21,8 @@ blackwire-common          = { path = "../blackwire-common" }
 blackwire-config          = { path = "../blackwire-config" }
 blackwire-tls             = { path = "../blackwire-tls" }
 blackwire-app             = { path = "../blackwire-app" }
+boring2 = { version = "=4.15.15", optional = true, features = ["cert-compression"] }
+tokio-boring2 = { version = "=4.15.15", optional = true }
 
 tokio.workspace             = true
 tokio-util.workspace        = true

@@ -7,6 +7,7 @@
 //! - `transport` handles TCP/TLS/REALITY/WebSocket/gRPC wrappers.
 //! - `protocol` holds shared protocol enums.
 
+mod capabilities;
 mod endpoint;
 mod logging_dns;
 mod profile;
@@ -15,11 +16,18 @@ mod routing;
 mod transport;
 mod vision;
 
+pub use capabilities::{
+    all_protocol_capabilities, protocol_capabilities, validate_endpoint_capabilities,
+    ProtocolCapabilities, TransportRequirement,
+};
 pub use endpoint::{
     CongestionSettings, EndpointCount, EndpointSettings, EndpointUser, FallbackSettings,
     InboundConfig, InboundLimitsConfig, OutboundConfig, PoolSettings, QuicSocketOverrides,
 };
-pub use logging_dns::{DnsConfig, FakeIpConfig, LogConfig};
+pub use logging_dns::{
+    DnsClientSubnet, DnsConfig, DnsFallbackPolicy, DnsQueryPolicy, DnsUpstreamSelection,
+    FakeIpConfig, LogConfig,
+};
 pub use profile::{
     explain_cost, validate_fast_profile, CopyMode, CostClass, CostReport, FastConfig,
     FastExperimentalBackendPolicy, FastLinuxConfig, FastPoolPolicy, FastRelayConfig,
@@ -33,8 +41,8 @@ pub use routing::{
 };
 pub use transport::{
     DownloadSettings, GrpcConfig, Hysteria2Config, PaddingBounds, PaddingBytes, RealityConfig,
-    RealityFallbackLimitConfig, ShadowTlsConfig, SniffingConfig, SplitHttpConfig,
-    StreamSettingsConfig, TlsConfig, WsConfig, XmuxConfig,
+    RealityFallbackLimitConfig, ShadowTlsConfig, SniffingConfig, SocketKeepaliveConfig,
+    SocketOptionsConfig, SplitHttpConfig, StreamSettingsConfig, TlsConfig, WsConfig, XmuxConfig,
 };
 pub use vision::{VisionConfig, VisionDirectCopyPolicy};
 

@@ -8,24 +8,25 @@
 //!
 //!   \[u16 metadata length\]\[metadata\]\[optional u16 data length + payload\]
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::{BufMut, BytesMut};
 use dashmap::DashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UdpSocket;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use blackwire_app::context::Context;
 use blackwire_app::dispatcher::Dispatcher;
+use blackwire_app::{runtime_stats, wait_for_user_write_budget, UserBandwidthDirection};
 use blackwire_common::{Address, BoxedStream, ProxyError};
 
 use super::codec::{decode_address_port_with_len, encode_address_port, Command};
-use super::udp::bind_udp_socket_for;
 
 /// Mux session id used by XUDP (Xray always sends `0` for XUDP frames).
 pub const XUDP_SESSION_ID: u16 = 0;
+
+#[path = "mux_udp.rs"]
+mod udp;
 
 /// Xray `MuxCoolAddress` — VLESS/VMess mux marker destination.
 pub use super::codec::MUX_COOL_DOMAIN as MUX_DOMAIN;
@@ -33,8 +34,8 @@ pub use super::codec::MUX_COOL_DOMAIN as MUX_DOMAIN;
 /// Metadata option: frame carries extra payload (`Opt(D)`).
 pub const OPT_DATA: u8 = 0x01;
 
-const MAX_META_LEN: usize = 512;
-const MAX_DATA_LEN: usize = 512 * 1024;
+pub(crate) const MAX_META_LEN: usize = 512;
+const MAX_DATA_LEN: usize = u16::MAX as usize;
 
 /// Mux session status byte (metadata byte 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,6 +307,7 @@ pub fn parse_frame(buf: &[u8]) -> Result<(FrameMetadata, Option<Vec<u8>>, usize)
     Ok((meta, payload, consumed))
 }
 
+#[cfg(test)]
 async fn read_mux_frame<R: AsyncReadExt + Unpin>(
     reader: &mut R,
 ) -> Result<(FrameMetadata, Option<Vec<u8>>), ProxyError> {
@@ -359,383 +361,197 @@ async fn write_mux_frame<W: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
+// Dropping a connection or replacing a session must abort its readers,
+// including early errors that bypass the normal EOF cleanup path.
+struct OwnedMuxTask(tokio::task::JoinHandle<()>);
+impl OwnedMuxTask {
+    fn abort(&self) {
+        self.0.abort();
+    }
+}
+impl Drop for OwnedMuxTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct MuxSession {
     upstream_writer: Arc<tokio::sync::Mutex<tokio::io::WriteHalf<BoxedStream>>>,
-    reader_task: tokio::task::JoinHandle<()>,
+    reader_task: OwnedMuxTask,
 }
 
-struct MuxUdpSession {
-    socket: Arc<UdpSocket>,
-    dest: Address,
-    reader_task: tokio::task::JoinHandle<()>,
+/// Stateful parser: idle timer ticks may cancel next() without losing bytes.
+struct FrameReader<R> {
+    stream: R,
+    buffered: BytesMut,
 }
-
-struct XudpUdpSession {
-    socket: Arc<UdpSocket>,
-    reader_task: tokio::task::JoinHandle<()>,
-}
-
-fn abort_xudp_session(session: Arc<XudpUdpSession>) {
-    session.reader_task.abort();
-}
-
-async fn clear_xudp_sessions(
-    xudp_sessions: &DashMap<[u8; 8], Arc<XudpUdpSession>>,
-    active_xudp: &tokio::sync::Mutex<Option<[u8; 8]>>,
-) {
-    for entry in xudp_sessions.iter() {
-        abort_xudp_session(Arc::clone(entry.value()));
+impl<R: AsyncReadExt + Unpin> FrameReader<R> {
+    fn new(stream: R) -> Self {
+        Self {
+            stream,
+            buffered: BytesMut::new(),
+        }
     }
-    xudp_sessions.clear();
-    *active_xudp.lock().await = None;
-}
-
-fn socket_addr_to_address(peer: SocketAddr) -> Address {
-    match peer {
-        SocketAddr::V4(v4) => Address::Ipv4(*v4.ip(), v4.port()),
-        SocketAddr::V6(v6) => Address::Ipv6(*v6.ip(), v6.port()),
-    }
-}
-
-async fn resolve_udp_dest(dest: &Address) -> Result<SocketAddr, ProxyError> {
-    match dest {
-        Address::Ipv4(ip, port) => Ok(SocketAddr::from((*ip, *port))),
-        Address::Ipv6(ip, port) => Ok(SocketAddr::from((*ip, *port))),
-        Address::Domain(name, port) => {
-            let addrs = tokio::net::lookup_host((name.as_str(), *port))
-                .await
-                .map_err(|e| ProxyError::DnsResolutionFailed(format!("{name}: {e}")))?;
-            prefer_ipv4(addrs).ok_or_else(|| ProxyError::DnsResolutionFailed(name.clone()))
+    async fn next(&mut self) -> Result<Option<(FrameMetadata, Option<Vec<u8>>)>, ProxyError> {
+        loop {
+            if self.buffered.len() >= 2 {
+                let length = usize::from(u16::from_be_bytes([self.buffered[0], self.buffered[1]]));
+                if !(4..=MAX_META_LEN).contains(&length) {
+                    return Err(ProxyError::Protocol("mux: invalid metadata length".into()));
+                }
+                if self.buffered.len() >= 2 + length {
+                    let metadata = parse_metadata(&self.buffered[2..2 + length])?;
+                    let start = 2 + length;
+                    if metadata.option & OPT_DATA == 0 {
+                        let _ = self.buffered.split_to(start);
+                        return Ok(Some((metadata, None)));
+                    }
+                    if self.buffered.len() >= start + 2 {
+                        let data_length = usize::from(u16::from_be_bytes([
+                            self.buffered[start],
+                            self.buffered[start + 1],
+                        ]));
+                        let end = start + 2 + data_length;
+                        if self.buffered.len() >= end {
+                            let frame = self.buffered.split_to(end);
+                            return Ok(Some((metadata, Some(frame[start + 2..].to_vec()))));
+                        }
+                    }
+                }
+            }
+            let mut chunk = [0; 4096];
+            let n = self.stream.read(&mut chunk).await?;
+            if n == 0 {
+                return if self.buffered.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(ProxyError::Protocol("mux: truncated frame".into()))
+                };
+            }
+            self.buffered.extend_from_slice(&chunk[..n]);
         }
     }
 }
 
-fn prefer_ipv4<I>(addrs: I) -> Option<SocketAddr>
-where
-    I: IntoIterator<Item = SocketAddr>,
-{
-    let mut first = None;
-    for addr in addrs {
-        if first.is_none() {
-            first = Some(addr);
-        }
-        if addr.is_ipv4() {
-            return Some(addr);
-        }
-    }
-    first
-}
-
-/// Demux Mux.Cool sub-streams on an authenticated VLESS connection.
 pub async fn relay_mux_cool(
     stream: BoxedStream,
     ctx: Context,
     dispatcher: Arc<dyn Dispatcher>,
 ) -> Result<(), ProxyError> {
-    let (mut reader, writer) = tokio::io::split(stream);
-    let mux_writer: Arc<tokio::sync::Mutex<tokio::io::WriteHalf<BoxedStream>>> =
-        Arc::new(tokio::sync::Mutex::new(writer));
-    let sessions: Arc<DashMap<u16, Arc<MuxSession>>> = Arc::new(DashMap::new());
-    let udp_sessions: Arc<DashMap<u16, Arc<MuxUdpSession>>> = Arc::new(DashMap::new());
-    let xudp_sessions: Arc<DashMap<[u8; 8], Arc<XudpUdpSession>>> = Arc::new(DashMap::new());
-    let active_xudp: Arc<tokio::sync::Mutex<Option<[u8; 8]>>> =
-        Arc::new(tokio::sync::Mutex::new(None));
+    relay_mux_cool_with_dns(stream, ctx, dispatcher, None).await
+}
 
-    loop {
-        let (meta, payload) = match read_mux_frame(&mut reader).await {
-            Ok(v) => v,
-            Err(ProxyError::Transport(_)) => break,
-            Err(e) if matches!(&e, ProxyError::Protocol(_)) => return Err(e),
-            Err(_) => break,
-        };
-
-        match meta.status {
-            SessionStatus::New => {
-                if is_xudp_metadata(&meta) {
-                    let Some((_, dest)) = meta.target.as_ref() else {
-                        return Err(ProxyError::Protocol("mux: New without target".into()));
-                    };
-                    let global_id = meta.global_id.expect("checked by is_xudp_metadata");
-                    debug!(
-                        session_id = meta.session_id,
-                        dest = %dest,
-                        global_id = %hex::encode(global_id),
-                        "mux: new XUDP flow"
-                    );
-                    // XUDP Keep frames do not carry a GlobalID, so a mux connection
-                    // cannot safely sustain multiple concurrent XUDP flows without
-                    // risking misrouting session-0 datagrams. Keep one active flow
-                    // per mux connection and replace any previous XUDP state here.
-                    clear_xudp_sessions(&xudp_sessions, &active_xudp).await;
-                    let upstream = resolve_udp_dest(dest).await?;
-                    let socket = Arc::new(bind_udp_socket_for(upstream).await?);
-                    if let Some(ref data) = payload {
-                        if !data.is_empty() {
-                            socket.send_to(data, upstream).await.map_err(|e| {
-                                ProxyError::Transport(format!("xudp UDP send: {e}"))
-                            })?;
-                        }
-                    }
-                    let writer = Arc::clone(&mux_writer);
-                    let sid = meta.session_id;
-                    let sock_reader = Arc::clone(&socket);
-                    let reader_task = tokio::spawn(async move {
-                        mux_xudp_to_client(writer, sid, sock_reader).await;
-                    });
-                    xudp_sessions.insert(
-                        global_id,
-                        Arc::new(XudpUdpSession {
-                            socket,
-                            reader_task,
-                        }),
-                    );
-                    *active_xudp.lock().await = Some(global_id);
-                    continue;
-                }
-                let Some((network, dest)) = meta.target else {
-                    return Err(ProxyError::Protocol("mux: New without target".into()));
-                };
-                match network {
-                    TargetNetwork::Tcp => {
-                        debug!(
-                            session_id = meta.session_id,
-                            %dest,
-                            "mux: new TCP sub-connection"
-                        );
-                        let mut upstream =
-                            dispatcher
-                                .connect_outbound(&ctx, &dest)
-                                .await
-                                .map_err(|e| {
-                                    warn!(
-                                        session_id = meta.session_id,
-                                        %dest,
-                                        error = %e,
-                                        "mux: outbound connect failed"
-                                    );
-                                    e
-                                })?;
-                        if let Some(ref data) = payload {
-                            if !data.is_empty() {
-                                upstream.write_all(data).await?;
-                            }
-                        }
-                        let (upstream_reader, upstream_writer) = tokio::io::split(upstream);
-                        let upstream_writer = Arc::new(tokio::sync::Mutex::new(upstream_writer));
-                        let writer = Arc::clone(&mux_writer);
-                        let sid = meta.session_id;
-                        let reader_task = tokio::spawn(async move {
-                            mux_upstream_to_client(writer, sid, upstream_reader).await;
-                        });
-                        sessions.insert(
-                            meta.session_id,
-                            Arc::new(MuxSession {
-                                upstream_writer,
-                                reader_task,
-                            }),
-                        );
-                    }
-                    TargetNetwork::Udp => {
-                        debug!(
-                            session_id = meta.session_id,
-                            %dest,
-                            "mux: new UDP sub-connection"
-                        );
-                        let upstream = resolve_udp_dest(&dest).await?;
-                        let socket = Arc::new(bind_udp_socket_for(upstream).await?);
-                        socket
-                            .connect(upstream)
-                            .await
-                            .map_err(|e| ProxyError::Transport(format!("mux UDP connect: {e}")))?;
-                        if let Some(ref data) = payload {
-                            if !data.is_empty() {
-                                socket.send(data).await.map_err(|e| {
-                                    ProxyError::Transport(format!("mux UDP send: {e}"))
-                                })?;
-                            }
-                        }
-                        let writer = Arc::clone(&mux_writer);
-                        let sid = meta.session_id;
-                        let sock_reader = Arc::clone(&socket);
-                        let reader_task = tokio::spawn(async move {
-                            mux_udp_to_client(writer, sid, sock_reader).await;
-                        });
-                        udp_sessions.insert(
-                            meta.session_id,
-                            Arc::new(MuxUdpSession {
-                                socket,
-                                dest,
-                                reader_task,
-                            }),
-                        );
-                    }
-                }
-            }
-            SessionStatus::Keep => {
-                if let Some((network, dest)) = meta.target {
-                    if network == TargetNetwork::Udp {
-                        if meta.session_id == XUDP_SESSION_ID {
-                            let gid = *active_xudp.lock().await;
-                            if let Some(gid) = gid {
-                                if let Some(session) = xudp_sessions.get(&gid) {
-                                    if let Some(ref data) = payload {
-                                        if !data.is_empty() {
-                                            let upstream = resolve_udp_dest(&dest).await?;
-                                            session.socket.send_to(data, upstream).await.map_err(
-                                                |e| {
-                                                    ProxyError::Transport(format!(
-                                                        "xudp UDP send: {e}"
-                                                    ))
-                                                },
-                                            )?;
-                                        }
-                                    }
-                                } else {
-                                    debug!("mux: XUDP Keep for missing active flow");
-                                }
-                            } else {
-                                debug!("mux: XUDP Keep with no active flow");
-                            }
-                            continue;
-                        }
-                        if let Some(session) = udp_sessions.get(&meta.session_id) {
-                            if let Some(ref data) = payload {
-                                if !data.is_empty() {
-                                    if dest == session.dest {
-                                        session.socket.send(data).await.map_err(|e| {
-                                            ProxyError::Transport(format!("mux UDP send: {e}"))
-                                        })?;
-                                    } else {
-                                        let upstream = resolve_udp_dest(&dest).await?;
-                                        session.socket.send_to(data, upstream).await.map_err(
-                                            |e| ProxyError::Transport(format!("mux UDP send: {e}")),
-                                        )?;
-                                    }
-                                }
-                            }
-                        }
+pub async fn relay_mux_cool_with_dns(
+    stream: BoxedStream,
+    ctx: Context,
+    dispatcher: Arc<dyn Dispatcher>,
+    _dns: Option<Arc<blackwire_app::dns::DnsModule>>,
+) -> Result<(), ProxyError> {
+    // The legacy DNS argument remains accepted; shared dispatch owns policy.
+    let (reader, writer) = tokio::io::split(stream);
+    let mut reader = FrameReader::new(reader);
+    let mux_writer = Arc::new(tokio::sync::Mutex::new(writer));
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    let mut reply_writer =
+        udp::WriterTask(tokio::spawn(udp::write_replies(rx, mux_writer.clone())));
+    let demux = async {
+        let sessions: DashMap<u16, Arc<MuxSession>> = DashMap::new();
+        let mut udp = udp::Sessions::new(dispatcher.clone(), ctx.clone(), tx);
+        let mut expiry = tokio::time::interval(std::time::Duration::from_secs(1));
+        expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            udp.expire();
+            let frame = tokio::select! {
+                frame = reader.next() => frame?,
+                _ = expiry.tick() => { udp.expire(); continue; }
+            };
+            let Some((meta, payload)) = frame else {
+                return Ok::<(), ProxyError>(());
+            };
+            match meta.status {
+                SessionStatus::New => {
+                    // A wire session ID has one active kind and generation.
+                    sessions.remove(&meta.session_id);
+                    if matches!(meta.target, Some((TargetNetwork::Udp, _))) {
+                        udp.open(&meta, payload)?;
                         continue;
                     }
-                }
-                if let Some(session) = sessions.get(&meta.session_id) {
-                    if let Some(ref data) = payload {
+                    udp.remove(meta.session_id);
+                    let Some((TargetNetwork::Tcp, dest)) = meta.target else {
+                        return Err(ProxyError::Protocol("mux: New without target".into()));
+                    };
+                    if ctx.vision_flow {
+                        return Err(ProxyError::Protocol(
+                            "Vision mux only accepts UDP targets".into(),
+                        ));
+                    }
+                    let mut upstream = dispatcher.connect_outbound(&ctx, &dest).await?;
+                    if let Some(data) = payload {
                         if !data.is_empty() {
-                            let mut up = session.upstream_writer.lock().await;
-                            up.write_all(data).await?;
+                            upstream.write_all(&data).await?;
                         }
                     }
-                } else if let Some(session) = udp_sessions.get(&meta.session_id) {
-                    if let Some(ref data) = payload {
-                        if !data.is_empty() {
-                            session
-                                .socket
-                                .send(data)
-                                .await
-                                .map_err(|e| ProxyError::Transport(format!("mux UDP send: {e}")))?;
-                        }
-                    }
-                } else {
-                    debug!(
-                        session_id = meta.session_id,
-                        "mux: Keep for unknown session"
+                    let (upstream_reader, upstream_writer) = tokio::io::split(upstream);
+                    let writer = mux_writer.clone();
+                    let sid = meta.session_id;
+                    let reader_task = tokio::spawn(async move {
+                        mux_upstream_to_client(writer, sid, upstream_reader).await;
+                    });
+                    sessions.insert(
+                        meta.session_id,
+                        Arc::new(MuxSession {
+                            upstream_writer: Arc::new(tokio::sync::Mutex::new(upstream_writer)),
+                            reader_task: OwnedMuxTask(reader_task),
+                        }),
                     );
                 }
-            }
-            SessionStatus::End => {
-                if let Some(ref data) = payload {
-                    if !data.is_empty() {
-                        if let Some(session) = sessions.get(&meta.session_id) {
-                            let mut up = session.upstream_writer.lock().await;
-                            let _ = up.write_all(data).await;
-                        } else if let Some(session) = udp_sessions.get(&meta.session_id) {
-                            let _ = session.socket.send(data).await;
+                SessionStatus::Keep => {
+                    if let Some((TargetNetwork::Udp, destination)) = meta.target {
+                        udp.send(meta.session_id, Some(destination), payload);
+                    } else if let Some(session) = sessions.get(&meta.session_id) {
+                        if let Some(data) = payload {
+                            if !data.is_empty() {
+                                session
+                                    .upstream_writer
+                                    .lock()
+                                    .await
+                                    .write_all(&data)
+                                    .await?;
+                            }
                         }
+                    } else if udp.contains(meta.session_id) {
+                        udp.send(meta.session_id, None, payload);
+                    } else {
+                        debug!(
+                            session_id = meta.session_id,
+                            "mux: Keep for unknown session"
+                        );
                     }
                 }
-                if let Some((_, session)) = sessions.remove(&meta.session_id) {
-                    session.reader_task.abort();
-                    let mut up = session.upstream_writer.lock().await;
-                    let _ = up.shutdown().await;
+                SessionStatus::End => {
+                    if let Some((_, session)) = sessions.remove(&meta.session_id) {
+                        if let Some(data) = payload {
+                            if !data.is_empty() {
+                                let _ = session.upstream_writer.lock().await.write_all(&data).await;
+                            }
+                        }
+                        session.reader_task.abort();
+                        let _ = session.upstream_writer.lock().await.shutdown().await;
+                    } else {
+                        udp.end(meta.session_id, payload);
+                    }
                 }
-                if let Some((_, session)) = udp_sessions.remove(&meta.session_id) {
-                    session.reader_task.abort();
-                }
-                if meta.session_id == XUDP_SESSION_ID {
-                    clear_xudp_sessions(&xudp_sessions, &active_xudp).await;
-                }
-            }
-            SessionStatus::KeepAlive => {
-                // Payload must be discarded per spec.
+                SessionStatus::KeepAlive => {}
             }
         }
-    }
-
-    for entry in sessions.iter() {
-        entry.value().reader_task.abort();
-    }
-    for entry in udp_sessions.iter() {
-        entry.value().reader_task.abort();
-    }
-    for entry in xudp_sessions.iter() {
-        entry.value().reader_task.abort();
-    }
-    Ok(())
-}
-
-async fn mux_xudp_to_client(
-    mux_writer: Arc<tokio::sync::Mutex<tokio::io::WriteHalf<BoxedStream>>>,
-    session_id: u16,
-    socket: Arc<UdpSocket>,
-) {
-    let mut buf = vec![0u8; 65535];
-    loop {
-        match socket.recv_from(&mut buf).await {
-            Ok((n, peer)) if n > 0 => {
-                let reply_dest = socket_addr_to_address(peer);
-                let meta = match encode_keep_metadata_udp(session_id, &reply_dest, OPT_DATA) {
-                    Ok(m) => m,
-                    Err(_) => break,
-                };
-                let mut guard = mux_writer.lock().await;
-                if write_mux_frame(&mut *guard, &meta, Some(&buf[..n]))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            _ => break,
+    };
+    tokio::select! {
+        result = demux => result,
+        result = &mut reply_writer.0 => match result {
+            Ok(result) => result,
+            Err(error) => Err(ProxyError::Transport(format!("mux UDP reply writer stopped: {error}"))),
         }
     }
-    let end_meta = encode_end_metadata(session_id, 0);
-    let mut guard = mux_writer.lock().await;
-    let _ = write_mux_frame(&mut *guard, &end_meta, None).await;
-}
-
-async fn mux_udp_to_client(
-    mux_writer: Arc<tokio::sync::Mutex<tokio::io::WriteHalf<BoxedStream>>>,
-    session_id: u16,
-    socket: Arc<UdpSocket>,
-) {
-    let mut buf = vec![0u8; 65535];
-    loop {
-        match socket.recv(&mut buf).await {
-            Ok(n) if n > 0 => {
-                let meta = encode_keep_metadata(session_id, OPT_DATA);
-                let mut guard = mux_writer.lock().await;
-                if write_mux_frame(&mut *guard, &meta, Some(&buf[..n]))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            _ => break,
-        }
-    }
-    let end_meta = encode_end_metadata(session_id, 0);
-    let mut guard = mux_writer.lock().await;
-    let _ = write_mux_frame(&mut *guard, &end_meta, None).await;
 }
 
 async fn mux_upstream_to_client(
@@ -775,6 +591,7 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UdpSocket;
 
     struct EchoDispatcher;
 
@@ -799,6 +616,26 @@ mod tests {
                 _ => return Err(ProxyError::Protocol("mux test: ipv4 only".into())),
             };
             Ok(Box::new(tcp_connect(socket_addr).await?))
+        }
+
+        async fn prepare_udp_route(
+            &self,
+            context: Context,
+            destination: Address,
+        ) -> Result<Option<blackwire_app::dispatcher::UdpOutboundRoute>, ProxyError> {
+            static HANDLER: std::sync::OnceLock<Arc<dyn blackwire_app::features::OutboundHandler>> =
+                std::sync::OnceLock::new();
+            let handler = HANDLER
+                .get_or_init(|| crate::freedom::FreedomOutbound::new("direct"))
+                .clone();
+            let mut context = context;
+            context.set_target(destination.clone(), blackwire_common::Network::Udp);
+            Ok(Some(blackwire_app::dispatcher::UdpOutboundRoute {
+                context,
+                destination,
+                outbound_tag: Arc::from("direct"),
+                handler,
+            }))
         }
 
         async fn dispatch_udp_datagram(
@@ -981,5 +818,72 @@ mod tests {
             Command::Tcp,
             &Address::Domain("example.com".into(), 443)
         ));
+    }
+    #[tokio::test]
+    async fn xudp_empty_packets_and_error_or_cancellation_release_reply_tasks() {
+        for cancel in [false, true] {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let destination =
+                    Address::Ipv4(Ipv4Addr::LOCALHOST, upstream.local_addr().unwrap().port());
+                let (mut peer, stream) = tokio::io::duplex(4096);
+                let relay = tokio::spawn(relay_mux_cool(
+                    Box::new(stream),
+                    Context::new("test", "127.0.0.1:1".parse().unwrap()).with_vision(true),
+                    Arc::new(EchoDispatcher),
+                ));
+                let metadata = encode_new_metadata_xudp(&destination, &[7; 8], OPT_DATA).unwrap();
+                peer.write_all(&encode_frame(&metadata, Some(b"")).unwrap())
+                    .await
+                    .unwrap();
+                let mut buffer = [0; 64];
+                let (n, source) = upstream.recv_from(&mut buffer).await.unwrap();
+                assert_eq!(n, 0);
+                upstream.send_to(b"", source).await.unwrap();
+                let (reply, payload) = read_mux_frame(&mut peer).await.unwrap();
+                assert_eq!(reply.status, SessionStatus::Keep);
+                assert_eq!(
+                    reply.target,
+                    Some((TargetNetwork::Udp, destination.clone()))
+                );
+                assert_eq!(payload, Some(Vec::new()));
+                let metadata = encode_keep_metadata_udp(0, &destination, OPT_DATA).unwrap();
+                peer.write_all(&encode_frame(&metadata, Some(b"second")).unwrap())
+                    .await
+                    .unwrap();
+                let (n, second) = upstream.recv_from(&mut buffer).await.unwrap();
+                assert_eq!(source, second);
+                assert_eq!(&buffer[..n], b"second");
+                if cancel {
+                    relay.abort();
+                    assert!(relay.await.unwrap_err().is_cancelled());
+                } else {
+                    peer.write_all(&[0, 3, 0, 0, 2]).await.unwrap();
+                    assert!(matches!(relay.await.unwrap(), Err(ProxyError::Protocol(_))));
+                }
+                assert_eq!(peer.read(&mut buffer).await.unwrap(), 0);
+                tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                    loop {
+                        if UdpSocket::bind(source).await.is_ok() {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn mux_length_cannot_wrap_on_oversized_payload() {
+        let metadata = encode_keep_metadata(0, OPT_DATA);
+        let payload = vec![0xab; 65535];
+        let wire = encode_frame(&metadata, Some(&payload)).unwrap();
+        assert_eq!(parse_frame(&wire).unwrap().1.unwrap(), payload);
+        assert!(encode_frame(&metadata, Some(&vec![0; 65536])).is_err());
     }
 }

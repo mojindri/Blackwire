@@ -1,0 +1,255 @@
+{
+  "peers": {
+    "stock": {
+      "manifest": {
+        "sing-box": {
+          "Path": "github.com/sagernet/sing-box",
+          "Version": "v1.13.13",
+          "Info": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-box/@v/v1.13.13.info",
+          "GoMod": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-box/@v/v1.13.13.mod",
+          "Zip": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-box/@v/v1.13.13.zip",
+          "Dir": "/path/to/user/go/pkg/mod/github.com/sagernet/sing-box@v1.13.13",
+          "Sum": "h1:pkaR7I3E4a3dx/Cln1ReOQRLzrPe33IOTxnM7ogHwLk=",
+          "GoModSum": "h1:PwioRu+Xwn6FUz9iYxgmd27jg3JLIvoSasyxC22vHms=",
+          "Origin": {
+            "VCS": "git",
+            "URL": "https://github.com/sagernet/sing-box",
+            "Hash": "55260b54571e1776d6b8bc278b5bb71327a6a23e",
+            "Ref": "refs/tags/v1.13.13"
+          }
+        },
+        "sing-quic": {
+          "Path": "github.com/sagernet/sing-quic",
+          "Version": "v0.6.1",
+          "Info": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-quic/@v/v0.6.1.info",
+          "GoMod": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-quic/@v/v0.6.1.mod",
+          "Zip": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-quic/@v/v0.6.1.zip",
+          "Dir": "/path/to/user/go/pkg/mod/github.com/sagernet/sing-quic@v0.6.1",
+          "Sum": "h1:lx0tcm99wIA1RkyvILNzRSsMy1k7TTQYIhx71E/WBlw=",
+          "GoModSum": "h1:K5bWvITOm4vE10fwLfrWpw27bCoVJ+tfQ79tOWg+Ko8=",
+          "Origin": {
+            "VCS": "git",
+            "URL": "https://github.com/sagernet/sing-quic",
+            "Hash": "907fec5e8e6b973ff6a06f22b9aae010e17c96b0"
+          }
+        },
+        "quic-go": {
+          "Path": "github.com/sagernet/quic-go",
+          "Version": "v0.59.0-sing-box-mod.4",
+          "Info": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/quic-go/@v/v0.59.0-sing-box-mod.4.info",
+          "GoMod": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/quic-go/@v/v0.59.0-sing-box-mod.4.mod",
+          "Zip": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/quic-go/@v/v0.59.0-sing-box-mod.4.zip",
+          "Dir": "/path/to/user/go/pkg/mod/github.com/sagernet/quic-go@v0.59.0-sing-box-mod.4",
+          "Sum": "h1:6qvrUW79S+CrPwWz6cMePXohgjHoKxLo3c+MDhNwc3o=",
+          "GoModSum": "h1:OqILvS182CyOol5zNNo6bguvOGgXzV459+chpRaUC+4=",
+          "Origin": {
+            "VCS": "git",
+            "URL": "https://github.com/sagernet/quic-go",
+            "Hash": "ccd46abedd39c6f8384b1df8daf42008724958f5"
+          }
+        },
+        "quic-go-selected": {
+          "Path": "github.com/sagernet/quic-go",
+          "Version": "v0.59.0-sing-box-mod.4",
+          "Replace": {
+            "Path": "/private/tmp/blackwire-tuic-confirmed-stock-v2-20261011/quic-go",
+            "Dir": "/private/tmp/blackwire-tuic-confirmed-stock-v2-20261011/quic-go",
+            "GoMod": "/private/tmp/blackwire-tuic-confirmed-stock-v2-20261011/quic-go/go.mod",
+            "GoVersion": "1.24"
+          },
+          "Dir": "/private/tmp/blackwire-tuic-confirmed-stock-v2-20261011/quic-go",
+          "GoMod": "/private/tmp/blackwire-tuic-confirmed-stock-v2-20261011/quic-go/go.mod",
+          "GoVersion": "1.24"
+        },
+        "peer_time_threshold": 1.125,
+        "peer_packet_threshold": 3,
+        "ciphertext_packet_numbers": true
+      },
+      "binary_sha256": "a8100caa2a8ca0c0fe68f714a1363cd8179cb01c34890ccda23f16c794a112b5",
+      "queue_sha256": "5b06beb750ba1f184bf9eae3fc70fc657b14d54b4b063d03351ccd6d14e15722",
+      "ackhandler_sha256": "776ca8fa7757b364f500b09899afe1d7f3f0819d8351eae81ba62b2454882789",
+      "cubic_sha256": "53e1bfe88c7d1c91bf5da1c0ae90fcff6df066f575829ccfad9cd3862e477dee"
+    },
+    "dequeue2": {
+      "manifest": {
+        "sing-box": {
+          "Path": "github.com/sagernet/sing-box",
+          "Version": "v1.13.13",
+          "Info": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-box/@v/v1.13.13.info",
+          "GoMod": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-box/@v/v1.13.13.mod",
+          "Zip": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-box/@v/v1.13.13.zip",
+          "Dir": "/path/to/user/go/pkg/mod/github.com/sagernet/sing-box@v1.13.13",
+          "Sum": "h1:pkaR7I3E4a3dx/Cln1ReOQRLzrPe33IOTxnM7ogHwLk=",
+          "GoModSum": "h1:PwioRu+Xwn6FUz9iYxgmd27jg3JLIvoSasyxC22vHms=",
+          "Origin": {
+            "VCS": "git",
+            "URL": "https://github.com/sagernet/sing-box",
+            "Hash": "55260b54571e1776d6b8bc278b5bb71327a6a23e",
+            "Ref": "refs/tags/v1.13.13"
+          }
+        },
+        "sing-quic": {
+          "Path": "github.com/sagernet/sing-quic",
+          "Version": "v0.6.1",
+          "Info": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-quic/@v/v0.6.1.info",
+          "GoMod": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-quic/@v/v0.6.1.mod",
+          "Zip": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-quic/@v/v0.6.1.zip",
+          "Dir": "/path/to/user/go/pkg/mod/github.com/sagernet/sing-quic@v0.6.1",
+          "Sum": "h1:lx0tcm99wIA1RkyvILNzRSsMy1k7TTQYIhx71E/WBlw=",
+          "GoModSum": "h1:K5bWvITOm4vE10fwLfrWpw27bCoVJ+tfQ79tOWg+Ko8=",
+          "Origin": {
+            "VCS": "git",
+            "URL": "https://github.com/sagernet/sing-quic",
+            "Hash": "907fec5e8e6b973ff6a06f22b9aae010e17c96b0"
+          }
+        },
+        "quic-go": {
+          "Path": "github.com/sagernet/quic-go",
+          "Version": "v0.59.0-sing-box-mod.4",
+          "Info": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/quic-go/@v/v0.59.0-sing-box-mod.4.info",
+          "GoMod": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/quic-go/@v/v0.59.0-sing-box-mod.4.mod",
+          "Zip": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/quic-go/@v/v0.59.0-sing-box-mod.4.zip",
+          "Dir": "/path/to/user/go/pkg/mod/github.com/sagernet/quic-go@v0.59.0-sing-box-mod.4",
+          "Sum": "h1:6qvrUW79S+CrPwWz6cMePXohgjHoKxLo3c+MDhNwc3o=",
+          "GoModSum": "h1:OqILvS182CyOol5zNNo6bguvOGgXzV459+chpRaUC+4=",
+          "Origin": {
+            "VCS": "git",
+            "URL": "https://github.com/sagernet/quic-go",
+            "Hash": "ccd46abedd39c6f8384b1df8daf42008724958f5"
+          }
+        },
+        "quic-go-selected": {
+          "Path": "github.com/sagernet/quic-go",
+          "Version": "v0.59.0-sing-box-mod.4",
+          "Replace": {
+            "Path": "/private/tmp/blackwire-tuic-reply-dequeue2-20261011/quic-go",
+            "Dir": "/private/tmp/blackwire-tuic-reply-dequeue2-20261011/quic-go",
+            "GoMod": "/private/tmp/blackwire-tuic-reply-dequeue2-20261011/quic-go/go.mod",
+            "GoVersion": "1.24"
+          },
+          "Dir": "/private/tmp/blackwire-tuic-reply-dequeue2-20261011/quic-go",
+          "GoMod": "/private/tmp/blackwire-tuic-reply-dequeue2-20261011/quic-go/go.mod",
+          "GoVersion": "1.24"
+        },
+        "peer_time_threshold": 1.125,
+        "peer_packet_threshold": 3,
+        "reply_dequeue_spacing_ms": 2,
+        "ciphertext_packet_numbers": true
+      },
+      "binary_sha256": "9d120e8e1a2430011e7c84ce6e687c994d41d65dcda0256fd389714b4550fda8",
+      "queue_sha256": "469c02bd0fb30b681cd78752362b45446546494f5a2c6ec8b7acb97fbd9cdf18",
+      "ackhandler_sha256": "776ca8fa7757b364f500b09899afe1d7f3f0819d8351eae81ba62b2454882789",
+      "cubic_sha256": "53e1bfe88c7d1c91bf5da1c0ae90fcff6df066f575829ccfad9cd3862e477dee"
+    },
+    "dequeue5": {
+      "manifest": {
+        "sing-box": {
+          "Path": "github.com/sagernet/sing-box",
+          "Version": "v1.13.13",
+          "Info": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-box/@v/v1.13.13.info",
+          "GoMod": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-box/@v/v1.13.13.mod",
+          "Zip": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-box/@v/v1.13.13.zip",
+          "Dir": "/path/to/user/go/pkg/mod/github.com/sagernet/sing-box@v1.13.13",
+          "Sum": "h1:pkaR7I3E4a3dx/Cln1ReOQRLzrPe33IOTxnM7ogHwLk=",
+          "GoModSum": "h1:PwioRu+Xwn6FUz9iYxgmd27jg3JLIvoSasyxC22vHms=",
+          "Origin": {
+            "VCS": "git",
+            "URL": "https://github.com/sagernet/sing-box",
+            "Hash": "55260b54571e1776d6b8bc278b5bb71327a6a23e",
+            "Ref": "refs/tags/v1.13.13"
+          }
+        },
+        "sing-quic": {
+          "Path": "github.com/sagernet/sing-quic",
+          "Version": "v0.6.1",
+          "Info": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-quic/@v/v0.6.1.info",
+          "GoMod": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-quic/@v/v0.6.1.mod",
+          "Zip": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/sing-quic/@v/v0.6.1.zip",
+          "Dir": "/path/to/user/go/pkg/mod/github.com/sagernet/sing-quic@v0.6.1",
+          "Sum": "h1:lx0tcm99wIA1RkyvILNzRSsMy1k7TTQYIhx71E/WBlw=",
+          "GoModSum": "h1:K5bWvITOm4vE10fwLfrWpw27bCoVJ+tfQ79tOWg+Ko8=",
+          "Origin": {
+            "VCS": "git",
+            "URL": "https://github.com/sagernet/sing-quic",
+            "Hash": "907fec5e8e6b973ff6a06f22b9aae010e17c96b0"
+          }
+        },
+        "quic-go": {
+          "Path": "github.com/sagernet/quic-go",
+          "Version": "v0.59.0-sing-box-mod.4",
+          "Info": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/quic-go/@v/v0.59.0-sing-box-mod.4.info",
+          "GoMod": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/quic-go/@v/v0.59.0-sing-box-mod.4.mod",
+          "Zip": "/path/to/user/go/pkg/mod/cache/download/github.com/sagernet/quic-go/@v/v0.59.0-sing-box-mod.4.zip",
+          "Dir": "/path/to/user/go/pkg/mod/github.com/sagernet/quic-go@v0.59.0-sing-box-mod.4",
+          "Sum": "h1:6qvrUW79S+CrPwWz6cMePXohgjHoKxLo3c+MDhNwc3o=",
+          "GoModSum": "h1:OqILvS182CyOol5zNNo6bguvOGgXzV459+chpRaUC+4=",
+          "Origin": {
+            "VCS": "git",
+            "URL": "https://github.com/sagernet/quic-go",
+            "Hash": "ccd46abedd39c6f8384b1df8daf42008724958f5"
+          }
+        },
+        "quic-go-selected": {
+          "Path": "github.com/sagernet/quic-go",
+          "Version": "v0.59.0-sing-box-mod.4",
+          "Replace": {
+            "Path": "/private/tmp/blackwire-tuic-reply-dequeue5-20261011/quic-go",
+            "Dir": "/private/tmp/blackwire-tuic-reply-dequeue5-20261011/quic-go",
+            "GoMod": "/private/tmp/blackwire-tuic-reply-dequeue5-20261011/quic-go/go.mod",
+            "GoVersion": "1.24"
+          },
+          "Dir": "/private/tmp/blackwire-tuic-reply-dequeue5-20261011/quic-go",
+          "GoMod": "/private/tmp/blackwire-tuic-reply-dequeue5-20261011/quic-go/go.mod",
+          "GoVersion": "1.24"
+        },
+        "peer_time_threshold": 1.125,
+        "peer_packet_threshold": 3,
+        "reply_dequeue_spacing_ms": 5,
+        "ciphertext_packet_numbers": true
+      },
+      "binary_sha256": "c7b61561512cf41f0b0fa595a1c76dee05b9fc493cb142dd6f097a2f9b9bf82d",
+      "queue_sha256": "8913a3ee0dc32a38b2e75e2062e17ea198aaa3b167d12326ac7b16b18e216dac",
+      "ackhandler_sha256": "776ca8fa7757b364f500b09899afe1d7f3f0819d8351eae81ba62b2454882789",
+      "cubic_sha256": "53e1bfe88c7d1c91bf5da1c0ae90fcff6df066f575829ccfad9cd3862e477dee"
+    }
+  },
+  "client": {
+    "binary_sha256": "0fc88df1240ff5f443866eba9c4bb6ea37164ae92abc3a09d512682df7903610",
+    "manifest": {
+      "quinn_proto_version": "0.11.14",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "crate_revision": {
+        "git": {
+          "sha1": "2c315aa7f9c2a6c1db87f8f51f40623a427c78fd"
+        },
+        "path_in_vcs": "quinn-proto"
+      },
+      "packet_threshold": 3,
+      "time_threshold": 2.0,
+      "fragment_spacing_ms": 0,
+      "packet_spacing_ms": 2,
+      "pool_associations_per_generation": 8,
+      "datagram_queue_bytes": 2097152,
+      "datagram_send_wait": false,
+      "deadline_includes_send": true,
+      "deadline_can_include_admission": true,
+      "full_size_recovery_available": true,
+      "sustained_loss_recovery_available": true,
+      "handler_handover_available": true,
+      "application_reload_available": true,
+      "submission_order_available": true,
+      "deadline_rejects_ready_overruns": true,
+      "workspace_snapshot": "/private/tmp/blackwire-tuic-reload-20261011/workspace",
+      "dependency_versions_unchanged": true
+    }
+  },
+  "validation": {
+    "go_race_pacing_tests": 3,
+    "python_relay_tests": 20,
+    "production_suite_rerun": false
+  },
+  "templates": {
+    "scripts/bench/build_tuic_trace_peer.py": "2889a254191b64fb4d370e0fd67960813fa22c920cb107bae6329cb3d3ff433a",
+    "scripts/bench/quic_reply_pacer_test.go": "56ecd85c2ed7d6219b01b06a63f3ba374a224bfb9cb9800c4b77841f309c74d4"
+  }
+}

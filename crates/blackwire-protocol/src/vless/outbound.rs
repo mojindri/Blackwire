@@ -17,12 +17,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use tracing::debug;
 
 use blackwire_app::context::Context;
-use blackwire_app::features::{OutboundConnectResult, OutboundHandler};
-use blackwire_common::{Address, BoxedStream, PrependedStream, ProxyError};
+use blackwire_app::features::{OutboundConnectResult, OutboundHandler, UdpOutboundSession};
+use blackwire_common::{tcp_connect, Address, BoxedStream, PrependedStream, ProxyError};
 
 use super::codec::{encode_request, Command};
 use super::vision::wrap_vision_stream;
@@ -187,10 +186,26 @@ impl OutboundHandler for VlessOutbound {
         &self.tag
     }
 
+    async fn open_udp_session(
+        &self,
+        _ctx: &Context,
+        dest: &Address,
+    ) -> Result<Option<Arc<dyn UdpOutboundSession>>, ProxyError> {
+        super::udp_session::validate_udp_target(&self.config.uuid, &self.config.flow, dest)?;
+        if !self.config.flow.is_empty() {
+            return Err(ProxyError::Protocol(
+                "Vision UDP requires a TLS or REALITY transport".into(),
+            ));
+        }
+        let stream = tcp_connect(self.config.server).await?;
+        super::open_vless_udp_session(Box::new(stream), &self.config.uuid, &self.config.flow, dest)
+            .await
+            .map(Some)
+    }
+
     async fn connect(&self, _ctx: &Context, dest: &Address) -> Result<BoxedStream, ProxyError> {
         // Plain TCP dial; transport-wrapped outbounds use TransportVlessOutbound instead.
-        let mut stream = TcpStream::connect(self.config.server).await?;
-        stream.set_nodelay(true)?;
+        let mut stream = tcp_connect(self.config.server).await?;
 
         debug!(
             server = %self.config.server,
@@ -241,8 +256,7 @@ impl OutboundHandler for VlessOutbound {
         dest: &Address,
         early_payload: Option<&[u8]>,
     ) -> Result<OutboundConnectResult, ProxyError> {
-        let stream = TcpStream::connect(self.config.server).await?;
-        stream.set_nodelay(true)?;
+        let stream = tcp_connect(self.config.server).await?;
 
         debug!(
             server = %self.config.server,
@@ -269,6 +283,58 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use crate::vless::codec as vless_codec;
+
+    #[tokio::test]
+    async fn plain_outbound_preserves_header_payload_and_response() {
+        for early in [false, true] {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let uuid = [8; 16];
+                let dest = Address::Domain("example.com".into(), 443);
+                let outbound = VlessOutbound::new(
+                    "test",
+                    VlessOutboundConfig {
+                        server: listener.local_addr().unwrap(),
+                        uuid,
+                        flow: String::new(),
+                    },
+                );
+                let expected_dest = dest.clone();
+                let server = tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let req = vless_codec::decode_request(&mut stream).await.unwrap();
+                    assert_eq!(req.uuid, uuid);
+                    assert_eq!(req.command, Command::Tcp);
+                    assert_eq!(req.dest, expected_dest);
+                    // Put payload in the same write as the response header to
+                    // exercise over-read preservation in both handler paths.
+                    stream.write_all(b"\x00\x00reply").await.unwrap();
+                    let mut payload = [0; 4];
+                    stream.read_exact(&mut payload).await.unwrap();
+                    assert_eq!(&payload, b"ping");
+                });
+                let ctx = Context::default();
+                let mut stream = if early {
+                    let result = outbound
+                        .connect_with_early_payload(&ctx, &dest, Some(b"ping"))
+                        .await
+                        .unwrap();
+                    assert!(result.wrote_early_payload);
+                    result.stream
+                } else {
+                    let mut stream = outbound.connect(&ctx, &dest).await.unwrap();
+                    stream.write_all(b"ping").await.unwrap();
+                    stream
+                };
+                let mut reply = [0; 5];
+                stream.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply, b"reply");
+                server.await.unwrap();
+            })
+            .await
+            .expect("VLESS handler roundtrip should complete");
+        }
+    }
 
     #[tokio::test]
     async fn connect_on_stream_with_early_payload_preserves_first_bytes() {

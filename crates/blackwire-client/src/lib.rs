@@ -44,6 +44,9 @@ impl ClientConfig {
             "TUN redirectPort {} requires a loopback SOCKS inbound on the same port",
             source.redirect_port
         );
+        anyhow::ensure!(source.dns_port != 0, "TUN dnsPort must not be zero");
+        // Interception and traffic must share one module, even with system DNS.
+        config.dns.get_or_insert_with(Default::default);
 
         let tun = TunConfig {
             name: source.name,
@@ -160,5 +163,201 @@ mod tests {
         assert!(client.proxy.tun.is_none());
         assert_eq!(client.tun.redirect_port, 12345);
         assert_eq!(client.tun.dns_port, 5300);
+        assert!(client.proxy.dns.is_some());
+    }
+
+    #[test]
+    fn client_rejects_zero_dns_port_before_runtime_startup() {
+        let config = parse(serde_json::json!({
+            "tun": { "redirectPort": 12345, "dnsPort": 0 },
+            "inbounds": [{"tag": "tun-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 12345}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        }));
+        assert!(ClientConfig::from_config(config).is_err());
+    }
+
+    #[tokio::test]
+    async fn tun_udp_uses_instance_routing_and_returns_wire_reply() {
+        use blackwire_core::Instance;
+        use blackwire_transport::tun::{
+            build_udp_response_packet, parse_ip_packet, IpPacket, TransportProtocol, UdpNatTable,
+        };
+        use std::sync::Arc;
+        let remote = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination = remote.local_addr().unwrap();
+        let config = parse(serde_json::json!({
+            "inbounds": [],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        }));
+        let instance = Instance::from_config(Arc::new(config)).await.unwrap();
+        let mut table = UdpNatTable::new(0, std::time::Duration::from_secs(60), 4)
+            .with_dispatcher(instance.dispatcher(), "tun-socks");
+        let request = IpPacket {
+            src: destination.ip(),
+            dst: "10.0.0.2".parse().unwrap(),
+            src_port: destination.port(),
+            dst_port: 12345,
+            protocol: TransportProtocol::Udp,
+            header_len: 0,
+            payload_offset: 0,
+            transport_offset: 0,
+            payload_len: 0,
+            tcp_seq: None,
+            tcp_ack: None,
+            tcp_flags: None,
+        };
+        let raw = build_udp_response_packet(&request, b"ping").unwrap();
+        let packet = parse_ip_packet(&raw).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        table.forward(&packet, &raw, &tx).await.unwrap();
+        let mut buf = [0; 32];
+        let (n, source) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            remote.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&buf[..n], b"ping");
+        remote.send_to(b"pong", source).await.unwrap();
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let packet = parse_ip_packet(&reply).unwrap();
+        assert_eq!(packet.src, destination.ip());
+        assert_eq!(packet.src_port, destination.port());
+        assert_eq!(packet.dst_port, 12345);
+        assert_eq!(packet.payload(&reply).unwrap(), b"pong");
+    }
+
+    #[tokio::test]
+    async fn tun_udp_persistent_session_reuses_port_and_accepts_multiple_replies() {
+        use blackwire_core::Instance;
+        use blackwire_transport::tun::{
+            build_udp_response_packet, parse_ip_packet, IpPacket, TransportProtocol, UdpNatTable,
+        };
+        use std::sync::Arc;
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let remote = tokio::net::UdpSocket::bind(bind).await.unwrap();
+            let destination = remote.local_addr().unwrap();
+            let client_ip = if destination.is_ipv6() {
+                "fd00::2"
+            } else {
+                "10.0.0.2"
+            };
+            let instance = Instance::from_config(Arc::new(parse(serde_json::json!({
+                "inbounds": [], "outbounds": [{"tag":"direct","protocol":"freedom"}]
+            }))))
+            .await
+            .unwrap();
+            let mut table = UdpNatTable::new(0, std::time::Duration::from_secs(60), 4)
+                .with_dispatcher(instance.dispatcher(), "tun-socks");
+            let request = IpPacket {
+                src: destination.ip(),
+                dst: client_ip.parse().unwrap(),
+                src_port: destination.port(),
+                dst_port: 12345,
+                protocol: TransportProtocol::Udp,
+                header_len: 0,
+                payload_offset: 0,
+                transport_offset: 0,
+                payload_len: 0,
+                tcp_seq: None,
+                tcp_ack: None,
+                tcp_flags: None,
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            // Send twice before any reply: receiving must not block sending.
+            for payload in [b"first".as_slice(), b"second".as_slice()] {
+                let raw = build_udp_response_packet(&request, payload).unwrap();
+                let packet = parse_ip_packet(&raw).unwrap();
+                table.forward(&packet, &raw, &tx).await.unwrap();
+            }
+            let mut buf = [0; 32];
+            let (n, peer) = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                remote.recv_from(&mut buf),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&buf[..n], b"first");
+            let (n, second_peer) = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                remote.recv_from(&mut buf),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&buf[..n], b"second");
+            assert_eq!(peer, second_peer);
+            // More replies than requests, including a zero-length datagram.
+            for payload in [
+                b"one".as_slice(),
+                b"two".as_slice(),
+                b"extra".as_slice(),
+                b"".as_slice(),
+            ] {
+                remote.send_to(payload, peer).await.unwrap();
+                let raw = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let packet = parse_ip_packet(&raw).unwrap();
+                assert_eq!(packet.src, destination.ip());
+                assert_eq!(packet.src_port, destination.port());
+                assert_eq!(packet.dst, client_ip.parse::<std::net::IpAddr>().unwrap());
+                assert_eq!(packet.dst_port, 12345);
+                assert_eq!(packet.payload(&raw).unwrap(), payload);
+            }
+            assert_eq!(table.len(), 1);
+            assert_eq!(table.clear_for_network_change(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn client_dns_listener_uses_instance_fakeip_state_without_installing_routes() {
+        use blackwire_app::dns::listener::DnsListener;
+        use blackwire_core::Instance;
+        use std::sync::Arc;
+        let temporary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = temporary.local_addr().unwrap().port();
+        drop(temporary);
+        let config = parse(serde_json::json!({
+            "tun": {"redirectPort": port, "dnsPort": 5300},
+            "dns": {"servers": [], "fake_ip": {"enabled": true, "pool": "198.18.0.0/30"}},
+            "inbounds": [{"tag": "tun-socks", "protocol": "socks", "listen": "127.0.0.1", "port": port}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        }));
+        let client = ClientConfig::from_config(config).unwrap();
+        let instance = Instance::from_config(Arc::new(client.proxy)).await.unwrap();
+        let dns = instance.dns_module().unwrap().clone();
+        let listener = DnsListener::bind_loopback(dns, 0).await.unwrap();
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut query = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in ["example", "test"] {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.extend_from_slice(&[0, 0, 1, 0, 1]);
+        socket.send_to(&query, listener.local_addr()).await.unwrap();
+        let mut response = [0; 512];
+        let (len, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            socket.recv_from(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&response[..2], &[0x12, 0x34]);
+        assert_eq!(&response[len - 4..len], &[198, 18, 0, 1]);
+        assert_eq!(
+            instance
+                .dns_module()
+                .unwrap()
+                .reverse_fake("198.18.0.1".parse().unwrap()),
+            Some("example.test".into())
+        );
     }
 }

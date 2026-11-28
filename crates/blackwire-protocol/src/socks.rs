@@ -127,15 +127,25 @@ impl InboundHandler for Socks5Inbound {
             }
             Socks5Request::UdpAssociate => {
                 debug!(source = %source, "SOCKS5 UDP ASSOCIATE");
-                let udp = tokio::net::UdpSocket::bind("0.0.0.0:0")
-                    .await
-                    .map_err(|e| ProxyError::Transport(format!("SOCKS5 UDP bind: {e}")))?;
+                let udp = tokio::net::UdpSocket::bind(if source.is_ipv6() {
+                    "[::]:0"
+                } else {
+                    "0.0.0.0:0"
+                })
+                .await
+                .map_err(|e| ProxyError::Transport(format!("SOCKS5 UDP bind: {e}")))?;
                 let bind_addr = udp
                     .local_addr()
                     .map_err(|e| ProxyError::Transport(format!("SOCKS5 UDP local_addr: {e}")))?;
                 send_bind_reply(&mut stream, REP_SUCCESS, bind_addr).await?;
-                crate::socks5_udp::relay_socks5_udp(stream, udp, source.ip(), self.tag.clone())
-                    .await
+                crate::socks5_udp::relay_socks5_udp(
+                    stream,
+                    udp,
+                    source.ip(),
+                    self.tag.clone(),
+                    dispatcher,
+                )
+                .await
             }
         }
     }

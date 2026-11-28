@@ -1,0 +1,10 @@
+{
+  "host": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+  "udp_sysctl": "net.inet.udp.maxdgram: 9216\nnet.inet.udp.recvspace: 786896\n",
+  "native_tuic_repeat_runs": 30,
+  "native_tuic_repeat_failures": 0,
+  "default_udp_65507_send": {
+    "errno": 40,
+    "message": "Message too long"
+  }
+}

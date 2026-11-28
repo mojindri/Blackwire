@@ -7,7 +7,7 @@ use crate::{
     ActivationClass, ActivationState, ConfigurationState, RevisionSummary, StoreError, StoreResult,
 };
 
-pub const EXPECTED_SCHEMA_VERSION: i64 = 16;
+pub const EXPECTED_SCHEMA_VERSION: i64 = 21;
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (
@@ -70,6 +70,20 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         16,
         include_str!("../migrations/0016_remove_manual_datagram_fec.sql"),
+    ),
+    (
+        17,
+        include_str!("../migrations/0017_dns_fallback_policy.sql"),
+    ),
+    (18, include_str!("../migrations/0018_dns_query_policy.sql")),
+    (19, include_str!("../migrations/0019_udp_pool_policy.sql")),
+    (
+        20,
+        include_str!("../migrations/0020_socket_and_tls_profile.sql"),
+    ),
+    (
+        21,
+        include_str!("../migrations/0021_tuic_udp_stream_relay.sql"),
     ),
 ];
 
@@ -411,7 +425,9 @@ fn is_retryable_transaction_error(error: &StoreError) -> bool {
     matches!(
         error,
         StoreError::Sql(sqlx::Error::Database(database))
-            if matches!(database.code().as_deref(), Some("1205" | "1213"))
+            // SQLx code() returns SQLSTATE, while these are MySQL error numbers.
+            if database.try_downcast_ref::<sqlx_mysql::MySqlDatabaseError>()
+                .is_some_and(|error| matches!(error.number(), 1205 | 1213))
     )
 }
 
@@ -451,14 +467,15 @@ async fn copy_revision_rows(
         "INSERT INTO inbounds SELECT ?, inbound_id, tag, listen_address, listen_port, protocol, enabled, position FROM inbounds WHERE revision_id=?",
         "INSERT INTO outbounds SELECT ?, outbound_id, tag, protocol, enabled, position, server_address, server_port, domain_strategy, deny_loopback, reject_ipv6_literal FROM outbounds WHERE revision_id=?",
         "INSERT INTO stream_settings SELECT ?, endpoint_kind, endpoint_id, network, security FROM stream_settings WHERE revision_id=?",
-        "INSERT INTO tls_settings SELECT ?, endpoint_kind, endpoint_id, server_name, allow_insecure, certificate_file, key_file FROM tls_settings WHERE revision_id=?",
+        "INSERT INTO tls_settings SELECT ?, endpoint_kind, endpoint_id, server_name, allow_insecure, certificate_file, key_file, fingerprint FROM tls_settings WHERE revision_id=?",
+        "INSERT INTO socket_settings SELECT ?, endpoint_kind, endpoint_id, routing_mark, tcp_fast_open, nodelay, recv_buffer_size, send_buffer_size, connect_timeout_ms, keepalive_idle_secs, keepalive_interval_secs, keepalive_retries FROM socket_settings WHERE revision_id=?",
         "INSERT INTO tls_alpn SELECT ?, endpoint_kind, endpoint_id, position, protocol FROM tls_alpn WHERE revision_id=?",
         "INSERT INTO reality_settings SELECT ?, endpoint_kind, endpoint_id, show_details, destination, private_key, public_key, short_id, fingerprint, server_name, max_time_diff_seconds, fallback_upload_after_bytes, fallback_upload_bytes_per_sec, fallback_upload_burst_bytes_per_sec, fallback_download_after_bytes, fallback_download_bytes_per_sec, fallback_download_burst_bytes_per_sec FROM reality_settings WHERE revision_id=?",
         "INSERT INTO reality_server_names SELECT ?, endpoint_kind, endpoint_id, position, server_name FROM reality_server_names WHERE revision_id=?",
         "INSERT INTO reality_short_ids SELECT ?, endpoint_kind, endpoint_id, position, short_id FROM reality_short_ids WHERE revision_id=?",
         "INSERT INTO shadowtls_settings SELECT ?, endpoint_kind, endpoint_id, password_value, destination, version FROM shadowtls_settings WHERE revision_id=?",
         "INSERT INTO inbound_protocol_settings SELECT ?, inbound_id, decryption, method, auth_value, up_mbps, down_mbps, endpoint_shards, network, auth_timeout_ms FROM inbound_protocol_settings WHERE revision_id=?",
-        "INSERT INTO outbound_protocol_settings SELECT ?, outbound_id, password_value, auth_value, method, uuid_value, flow, server_name, skip_certificate_verify, endpoint_shards FROM outbound_protocol_settings WHERE revision_id=?",
+        "INSERT INTO outbound_protocol_settings SELECT ?, outbound_id, password_value, auth_value, method, uuid_value, flow, server_name, skip_certificate_verify, endpoint_shards, udp_pool_enabled, tuic_udp_stream_relay FROM outbound_protocol_settings WHERE revision_id=?",
         "INSERT INTO websocket_settings SELECT ?, endpoint_kind, endpoint_id, transport_kind, request_path FROM websocket_settings WHERE revision_id=?",
         "INSERT INTO transport_headers SELECT ?, endpoint_kind, endpoint_id, transport_kind, header_name, header_value FROM transport_headers WHERE revision_id=?",
         "INSERT INTO splithttp_settings SELECT ?, endpoint_kind, endpoint_id, method_value, mode_value, uplink_http_method, padding_kind, padding_fixed, padding_range, padding_min, padding_max, padding_from, padding_to, padding_method, padding_header, padding_key, padding_placement, session_placement, session_key, seq_placement, seq_key, uplink_data_placement, uplink_data_key, uplink_chunk_size, sc_max_buffered_posts, xmux_configured, xmux_max_concurrency, xmux_max_connections, xmux_c_max_reuse_times, xmux_h_max_request_times, xmux_h_max_reusable_secs, xmux_h_keep_alive_period, download_configured, download_network, download_security FROM splithttp_settings WHERE revision_id=?",
@@ -470,7 +487,7 @@ async fn copy_revision_rows(
         "INSERT INTO inbound_limits SELECT ?, inbound_id, max_connections, max_handshake_seconds, max_idle_seconds FROM inbound_limits WHERE revision_id=?",
         "INSERT INTO users SELECT ?, user_id, inbound_id, email, enabled, flow, note, traffic_limit_bytes, expiry_at, subscription_token FROM users WHERE revision_id=?",
         "INSERT INTO user_credentials SELECT ?, user_id, credential_kind, uuid_value, password_value, method, auth_value FROM user_credentials WHERE revision_id=?",
-        "INSERT INTO dns_config SELECT ?, enabled FROM dns_config WHERE revision_id=?",
+        "INSERT INTO dns_config (revision_id,enabled,fallback_invalid_upstreams,fallback_routing_errors,fallback_routing_timeouts,fallback_prefetch_timeouts,upstream_selection) SELECT ?,enabled,fallback_invalid_upstreams,fallback_routing_errors,fallback_routing_timeouts,fallback_prefetch_timeouts,upstream_selection FROM dns_config WHERE revision_id=?",
         "INSERT INTO dns_servers SELECT ?, position, address FROM dns_servers WHERE revision_id=?",
         "INSERT INTO routing_config SELECT ?, enabled, domain_strategy, geoip_file, geosite_file FROM routing_config WHERE revision_id=?",
         "INSERT INTO routing_rules SELECT ?, rule_id, position, rule_type, port_expression, outbound_id FROM routing_rules WHERE revision_id=?",
@@ -517,4 +534,230 @@ mod tests {
             );
         }
     }
+    #[tokio::test]
+    #[ignore = "requires a fresh isolated MySQL 8 database in BLACKWIRE_TEST_DATABASE_URL"]
+    async fn mysql_udp_pool_policy_survives_upgrade_save_snapshot_and_revision_fork() {
+        use super::*;
+        use crate::{ActivationClass, OutboundWrite};
+        use blackwire_config::schema::EndpointSettings;
+        let database = Database::connect(DatabaseOptions {
+            url: std::env::var("BLACKWIRE_TEST_DATABASE_URL")
+                .expect("isolated database URL required"),
+            max_connections: 4,
+            acquire_timeout: std::time::Duration::from_secs(5),
+        })
+        .await
+        .unwrap();
+        // Exercise upgrade of pre-existing protocol rows, rather than only fresh schema creation.
+        let mut conn = database.pool.acquire().await.unwrap();
+        for (_, script) in MIGRATIONS.iter().filter(|(version, _)| *version < 19) {
+            execute_migration_script(&mut conn, script).await.unwrap();
+        }
+        for (id, protocol) in [(101i64, "tuic"), (102, "hysteria2")] {
+            sqlx::query("INSERT INTO outbounds (revision_id,outbound_id,tag,protocol,enabled,position,server_address,server_port) VALUES (1,?,?,?,TRUE,?,'127.0.0.1',443)")
+                .bind(id).bind(protocol).bind(protocol).bind(id).execute(&mut *conn).await.unwrap();
+            sqlx::query("INSERT INTO outbound_protocol_settings (revision_id,outbound_id,password_value,auth_value,uuid_value,skip_certificate_verify) VALUES (1,?,'secret','secret','11111111-1111-1111-1111-111111111111',TRUE)")
+                .bind(id).execute(&mut *conn).await.unwrap();
+        }
+        drop(conn);
+        database.migrate().await.unwrap();
+        database.verify_schema().await.unwrap();
+        let initial = database.load_config(1).await.unwrap();
+        assert!(initial.config.outbounds.iter().all(|outbound| outbound
+            .settings
+            .udp_pool_enabled
+            .is_none()
+            && outbound.settings.tuic_udp_stream_relay.is_none()));
+        let mut revision = 1;
+        for (id, protocol) in [(101i64, "tuic"), (102, "hysteria2")] {
+            for policy in [Some(true), None, Some(false)] {
+                let write = OutboundWrite {
+                    id: Some(id),
+                    tag: protocol.into(),
+                    protocol: protocol.into(),
+                    enabled: true,
+                    address: Some("127.0.0.1".into()),
+                    port: Some(443),
+                    transport: "quic".into(),
+                    security: "tls".into(),
+                    settings: Some(EndpointSettings {
+                        password: Some("secret".into()),
+                        auth: Some("secret".into()),
+                        uuid: Some("11111111-1111-1111-1111-111111111111".into()),
+                        skip_cert_verify: true,
+                        udp_pool_enabled: policy,
+                        tuic_udp_stream_relay: if protocol == "tuic" { policy } else { None },
+                        ..Default::default()
+                    }),
+                    stream_settings: None,
+                };
+                let before = database.load_config(revision).await.unwrap();
+                let saved = database
+                    .save_outbound("pool-policy-test", revision, write)
+                    .await
+                    .unwrap();
+                assert_eq!(saved.activation_class, ActivationClass::ListenerHandover);
+                let after = database.load_config(saved.revision).await.unwrap();
+                let target = after
+                    .config
+                    .outbounds
+                    .iter()
+                    .find(|outbound| outbound.tag == protocol)
+                    .unwrap();
+                assert_eq!(
+                    target.settings.udp_pool_enabled,
+                    Some(policy.unwrap_or(true))
+                );
+                assert_eq!(
+                    target.settings.tuic_udp_stream_relay,
+                    (protocol == "tuic").then_some(policy.unwrap_or(true))
+                );
+                // Parent revision stays immutable; unrelated outbound child rows survive every fork.
+                let parent = database.load_config(revision).await.unwrap();
+                assert_eq!(
+                    parent
+                        .config
+                        .outbounds
+                        .iter()
+                        .find(|outbound| outbound.tag == protocol)
+                        .unwrap()
+                        .settings,
+                    before
+                        .config
+                        .outbounds
+                        .iter()
+                        .find(|outbound| outbound.tag == protocol)
+                        .unwrap()
+                        .settings
+                );
+                let other = after
+                    .config
+                    .outbounds
+                    .iter()
+                    .find(|outbound| {
+                        matches!(outbound.tag.as_str(), "tuic" | "hysteria2")
+                            && outbound.tag != protocol
+                    })
+                    .unwrap();
+                let prior_other = before
+                    .config
+                    .outbounds
+                    .iter()
+                    .find(|outbound| {
+                        matches!(outbound.tag.as_str(), "tuic" | "hysteria2")
+                            && outbound.tag != protocol
+                    })
+                    .unwrap();
+                assert_eq!(
+                    other.settings.udp_pool_enabled,
+                    prior_other.settings.udp_pool_enabled
+                );
+                revision = saved.revision;
+                if policy.is_none() {
+                    let envelope = OutboundWrite {
+                        id: Some(id),
+                        tag: protocol.into(),
+                        protocol: protocol.into(),
+                        enabled: true,
+                        address: Some("127.0.0.1".into()),
+                        port: Some(443),
+                        transport: "quic".into(),
+                        security: "tls".into(),
+                        settings: None,
+                        stream_settings: None,
+                    };
+                    let saved = database
+                        .save_outbound("pool-policy-test", revision, envelope)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        database
+                            .load_config(saved.revision)
+                            .await
+                            .unwrap()
+                            .config
+                            .outbounds
+                            .iter()
+                            .find(|outbound| outbound.tag == protocol)
+                            .unwrap()
+                            .settings
+                            .udp_pool_enabled,
+                        Some(true)
+                    );
+                    revision = saved.revision;
+                }
+            }
+        }
+        let mut invalid: OutboundWrite = serde_json::from_value(serde_json::json!({
+            "tag":"direct", "protocol":"freedom", "enabled":true, "transport":"tcp", "security":"none",
+            "settings":{"udpPoolEnabled":true}
+        })).unwrap();
+        assert!(database
+            .save_outbound("pool-policy-test", revision, invalid.clone())
+            .await
+            .is_err());
+        invalid.settings = Some(EndpointSettings {
+            tuic_udp_stream_relay: Some(true),
+            ..Default::default()
+        });
+        assert!(database
+            .save_outbound("pool-policy-test", revision, invalid.clone())
+            .await
+            .is_err());
+        invalid.settings = None;
+        let forked = database
+            .save_outbound("pool-policy-test", revision, invalid)
+            .await
+            .unwrap();
+        let snapshot = database.load_config(forked.revision).await.unwrap();
+        for tag in ["tuic", "hysteria2"] {
+            assert_eq!(
+                snapshot
+                    .config
+                    .outbounds
+                    .iter()
+                    .find(|outbound| outbound.tag == tag)
+                    .unwrap()
+                    .settings
+                    .udp_pool_enabled,
+                Some(false)
+            );
+        }
+        let switch = OutboundWrite {
+            id: Some(101),
+            tag: "tuic".into(),
+            protocol: "freedom".into(),
+            enabled: true,
+            address: None,
+            port: None,
+            transport: "tcp".into(),
+            security: "none".into(),
+            settings: None,
+            stream_settings: None,
+        };
+        let switched = database
+            .save_outbound("pool-policy-test", forked.revision, switch)
+            .await
+            .unwrap();
+        let switched = database.load_config(switched.revision).await.unwrap();
+        let switched_settings = &switched
+            .config
+            .outbounds
+            .iter()
+            .find(|outbound| outbound.tag == "tuic")
+            .unwrap()
+            .settings;
+        assert_eq!(switched_settings.udp_pool_enabled, None);
+        assert_eq!(switched_settings.tuic_udp_stream_relay, None);
+        assert_eq!(
+            database.load_config(1).await.unwrap().config.outbounds[0]
+                .settings
+                .udp_pool_enabled,
+            None
+        );
+    }
 }
+
+#[cfg(test)]
+#[path = "socket_profile_tests.rs"]
+mod socket_profile_tests;

@@ -8,6 +8,7 @@ authors.workspace = true
 
 [features]
 default = []
+browser-tls = ["blackwire-core/browser-tls"]
 # Optional global allocators. mimalloc is cross-platform (Linux + Windows);
 # jemalloc is non-Windows only. Both are off by default: local micro-benchmarks
 # showed no throughput gain over system malloc and a small RSS increase, so

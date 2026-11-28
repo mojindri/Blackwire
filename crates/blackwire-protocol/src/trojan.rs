@@ -25,6 +25,8 @@ pub mod codec;
 pub mod inbound;
 pub mod outbound;
 pub mod udp;
+pub mod udp_session;
+pub use udp_session::open_trojan_udp_session;
 
 pub use codec::compute_token;
 pub use inbound::{TrojanInbound, TrojanUser};

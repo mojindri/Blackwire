@@ -8,8 +8,9 @@ use blackwire_config::schema::{
     HealthCheckConfig, InboundConfig, InboundLimitsConfig, LimitsConfig, LogConfig, NetworkType,
     OutboundConfig, PaddingBounds, PaddingBytes, ProfileMode, Protocol, QuicConfig,
     QuicSocketOverrides, RealityConfig, RealityFallbackLimitConfig, RoutingConfig, RoutingRule,
-    SecurityType, ShadowTlsConfig, SniffingConfig, SplitHttpConfig, StatsConfig,
-    StreamSettingsConfig, TlsConfig, VisionConfig, WsConfig, XmuxConfig,
+    SecurityType, ShadowTlsConfig, SniffingConfig, SocketKeepaliveConfig, SocketOptionsConfig,
+    SplitHttpConfig, StatsConfig, StreamSettingsConfig, TlsConfig, VisionConfig, WsConfig,
+    XmuxConfig,
 };
 use sqlx::{MySqlPool, Row};
 
@@ -255,7 +256,7 @@ async fn load_outbounds(pool: &MySqlPool, revision: i64) -> StoreResult<Vec<Outb
                 .unwrap_or(false),
             ..Default::default()
         };
-        if let Some(protocol) = sqlx::query("SELECT password_value, auth_value, method, uuid_value, flow, server_name, skip_certificate_verify, endpoint_shards FROM outbound_protocol_settings WHERE revision_id=? AND outbound_id=?")
+        if let Some(protocol) = sqlx::query("SELECT password_value, auth_value, method, uuid_value, flow, server_name, skip_certificate_verify, endpoint_shards, udp_pool_enabled, tuic_udp_stream_relay FROM outbound_protocol_settings WHERE revision_id=? AND outbound_id=?")
             .bind(revision).bind(outbound_id).fetch_optional(pool).await? {
             settings.password = bytes_string(&protocol, "password_value")?;
             settings.auth = bytes_string(&protocol, "auth_value")?;
@@ -265,6 +266,8 @@ async fn load_outbounds(pool: &MySqlPool, revision: i64) -> StoreResult<Vec<Outb
             settings.server_name = protocol.try_get("server_name")?;
             settings.skip_cert_verify = protocol.try_get::<Option<bool>, _>("skip_certificate_verify")?.unwrap_or(false);
             settings.endpoint_shards = protocol.try_get::<Option<u32>, _>("endpoint_shards")?.map(usize::try_from).transpose().map_err(decode_error)?;
+            settings.udp_pool_enabled = protocol.try_get("udp_pool_enabled")?;
+            settings.tuic_udp_stream_relay = protocol.try_get("tuic_udp_stream_relay")?;
         }
         load_endpoint_tuning(pool, revision, "outbound", outbound_id, &mut settings).await?;
         if matches!(
@@ -354,11 +357,23 @@ async fn load_stream(
         security: parse_security(&row.try_get::<String, _>("security")?)?,
         ..Default::default()
     };
-    if let Some(tls) = sqlx::query("SELECT server_name, allow_insecure, certificate_file, key_file FROM tls_settings WHERE revision_id = ? AND endpoint_kind = ? AND endpoint_id = ?")
+    if let Some(socket) = sqlx::query("SELECT routing_mark,tcp_fast_open,nodelay,recv_buffer_size,send_buffer_size,connect_timeout_ms,keepalive_idle_secs,keepalive_interval_secs,keepalive_retries FROM socket_settings WHERE revision_id=? AND endpoint_kind=? AND endpoint_id=?")
+        .bind(revision).bind(kind).bind(id).fetch_optional(pool).await? {
+        let idle: Option<u32> = socket.try_get("keepalive_idle_secs")?;
+        let keepalive = match idle {
+            Some(idle_secs) => Some(SocketKeepaliveConfig { idle_secs, interval_secs: socket.try_get("keepalive_interval_secs")?, retries: socket.try_get("keepalive_retries")? }),
+            None => None,
+        };
+        stream.sockopt = Some(SocketOptionsConfig {
+            routing_mark: socket.try_get("routing_mark")?, tcp_fast_open: socket.try_get("tcp_fast_open")?, nodelay: socket.try_get("nodelay")?,
+            recv_buffer_size: socket.try_get("recv_buffer_size")?, send_buffer_size: socket.try_get("send_buffer_size")?, connect_timeout_ms: socket.try_get("connect_timeout_ms")?, keepalive,
+        });
+    }
+    if let Some(tls) = sqlx::query("SELECT server_name, allow_insecure, certificate_file, key_file, fingerprint FROM tls_settings WHERE revision_id = ? AND endpoint_kind = ? AND endpoint_id = ?")
         .bind(revision).bind(kind).bind(id).fetch_optional(pool).await? {
         let alpn = sqlx::query_scalar("SELECT protocol FROM tls_alpn WHERE revision_id = ? AND endpoint_kind = ? AND endpoint_id = ? ORDER BY position")
             .bind(revision).bind(kind).bind(id).fetch_all(pool).await?;
-        stream.tls_settings = Some(TlsConfig { server_name: tls.try_get("server_name")?, allow_insecure: tls.try_get("allow_insecure")?, alpn, certificate_file: tls.try_get("certificate_file")?, key_file: tls.try_get("key_file")? });
+        stream.tls_settings = Some(TlsConfig { fingerprint: tls.try_get("fingerprint")?, server_name: tls.try_get("server_name")?, allow_insecure: tls.try_get("allow_insecure")?, alpn, certificate_file: tls.try_get("certificate_file")?, key_file: tls.try_get("key_file")? });
     }
     if let Some(reality) = sqlx::query("SELECT show_details, destination, private_key, public_key, short_id, fingerprint, server_name, max_time_diff_seconds, fallback_upload_after_bytes, fallback_upload_bytes_per_sec, fallback_upload_burst_bytes_per_sec, fallback_download_after_bytes, fallback_download_bytes_per_sec, fallback_download_burst_bytes_per_sec FROM reality_settings WHERE revision_id = ? AND endpoint_kind = ? AND endpoint_id = ?")
         .bind(revision).bind(kind).bind(id).fetch_optional(pool).await? {
@@ -555,8 +570,14 @@ async fn load_dns(pool: &MySqlPool, revision: i64) -> StoreResult<Option<DnsConf
     .bind(revision)
     .fetch_all(pool)
     .await?;
+    let policy = crate::routing::load_dns_policy(pool, revision)
+        .await?
+        .map(|(_, fallback, query)| (fallback, query))
+        .unwrap_or_default();
     Ok(Some(DnsConfig {
         servers,
+        fallback: policy.0,
+        query: policy.1,
         fake_ip: None,
     }))
 }

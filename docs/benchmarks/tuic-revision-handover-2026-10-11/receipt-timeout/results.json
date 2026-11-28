@@ -1,0 +1,35 @@
+{
+  "checks": [
+    "eight full-size initial TUIC routes"
+  ],
+  "phases": [],
+  "traffic": {
+    "sent": 260,
+    "received": 219,
+    "missed": 35,
+    "unfinished": 6
+  },
+  "fresh_timeouts": [],
+  "held_timeouts": [],
+  "fixture": "real CLI + disposable MySQL + unmodified peer",
+  "success": false,
+  "error": "TimeoutError('fixture condition did not become true')",
+  "relay": {
+    "up_packets": 1244,
+    "down_packets": 1590,
+    "up_dropped": 23,
+    "down_dropped": 30,
+    "queue_dropped": 0,
+    "socket_errors": 0,
+    "admission_dropped": 0,
+    "up_reordered": 377,
+    "down_reordered": 516,
+    "trace_dropped": 0,
+    "upstream_sockets": 1
+  },
+  "binaries": {
+    "/path/to/user/Blackwire/target/debug/blackwire": "2e3387ac9ea2fc8bddc507c19330e0eeb9b0c9b479ecc33b1e3113904dda8dec",
+    "/opt/homebrew/Cellar/sing-box/1.13.13/bin/sing-box": "c7c0317f33cf30a253b3efbe206cd9094d35f40242ae029999c3855e49a46bd9"
+  },
+  "strict_deadlines_passed": false
+}

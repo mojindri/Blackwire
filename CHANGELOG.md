@@ -6,6 +6,42 @@ This project is pre-1.0. The support contract is owned by
 [docs/release.md](docs/release.md), and detailed feature evidence is owned by
 [docs/feature-matrix.md](docs/feature-matrix.md).
 
+## 0.2.7 - 2026-11-28
+
+### Fixed
+
+- Retry MySQL deadlock and lock-timeout failures using the driver's numeric
+  error codes. A forced deadlock on the deployment server now completes the
+  panel save successfully after retrying.
+- Preserve UDP routing context, packet framing, fragment bounds and association
+  cleanup across native TUIC, Hysteria2, VLESS, VMess, Trojan and Shadowsocks 2022.
+- Refresh cached route metadata after route-only configuration reloads.
+
+### Changed
+
+- Consolidate shared socket, DNS, security-wrapper and UDP session handling.
+- Add typed DNS fallback/query policy, socket settings and TLS fingerprint
+  persistence.
+- Spread native TUIC pooled associations across up to eight connections and
+  pace fragmented packets to reduce reordering and jitter failures. This
+  increases large-packet latency and reduces clean-link throughput.
+- Add the opt-in TUIC outbound setting `tuicUdpStreamRelay` for standard
+  QUIC stream packet relay. Native UDP remains the default. Native datagrams
+  can still be lost during sustained network loss.
+- Require MySQL schema 21. Apply migrations explicitly using the migrator
+  account before starting the new services.
+
+### Upgrade and recovery
+
+- The schema 16 to 21 upgrade, service startup, revision activation, failed
+  handover retention, database interruption and full rollback were rehearsed
+  on the deployment server using an isolated database copy.
+- Back up MySQL and the previous binaries before upgrading. Application revision
+  rollback does not downgrade the database schema. Disaster recovery requires
+  MySQL dumps, storage snapshots or binlogs.
+- Broad client-app compatibility and real WAN performance remain unverified.
+  Client development and release certification remain deferred.
+
 ## 0.2.6 - 2026-08-21
 
 ### Removed

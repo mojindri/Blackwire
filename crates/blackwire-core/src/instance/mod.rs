@@ -171,6 +171,9 @@ use crate::ws_tls::{
 
 /// Running proxy instance plus reload handles for live config updates.
 pub struct Instance {
+    dispatcher: Arc<dyn Dispatcher>,
+    /// Shared DNS state for client interception and dispatcher FakeIP restoration.
+    dns: Option<Arc<blackwire_app::dns::DnsModule>>,
     /// Background task handles. Kept alive as long as `Instance` is alive.
     tasks: Vec<JoinHandle<()>>,
     /// Hot-reload state shared with the config watcher.
@@ -207,6 +210,46 @@ impl Instance {
             config.tun.is_none(),
             "TUN configuration is client-owned; start it through blackwire-client"
         );
+        for inbound in &config.inbounds {
+            blackwire_config::schema::validate_endpoint_capabilities(
+                &inbound.protocol,
+                &inbound.settings,
+                inbound.stream_settings.as_ref(),
+                true,
+            )
+            .map_err(anyhow::Error::msg)?;
+            if let Some(settings) = &inbound.stream_settings {
+                settings
+                    .validate_socket_scope(&inbound.protocol, true)
+                    .map_err(anyhow::Error::msg)?;
+                settings
+                    .validate_browser_tls_scope(&inbound.protocol, true)
+                    .map_err(anyhow::Error::msg)?;
+            }
+        }
+        for outbound in &config.outbounds {
+            blackwire_config::schema::validate_endpoint_capabilities(
+                &outbound.protocol,
+                &outbound.settings,
+                outbound.stream_settings.as_ref(),
+                false,
+            )
+            .map_err(anyhow::Error::msg)?;
+            if let Some(settings) = &outbound.stream_settings {
+                settings
+                    .validate_socket_scope(&outbound.protocol, false)
+                    .map_err(anyhow::Error::msg)?;
+                settings
+                    .validate_browser_tls_scope(&outbound.protocol, false)
+                    .map_err(anyhow::Error::msg)?;
+                blackwire_transport::security::validate_tls_fingerprint(
+                    settings
+                        .tls_settings
+                        .as_ref()
+                        .and_then(|tls| tls.fingerprint.as_deref()),
+                )?;
+            }
+        }
         let mut tasks = Vec::with_capacity(config.inbounds.len().saturating_add(4));
         let data_plane = compile_data_plane(config.as_ref());
 
@@ -450,13 +493,13 @@ impl Instance {
                     })?;
                     let socket = std::sync::Arc::new(socket);
                     info!(tag = %in_cfg.tag, addr = %addr, "starting SS-2022 UDP inbound");
-                    let dns_for_udp = dns.clone();
+                    let dispatcher_for_udp = dispatcher.clone() as Arc<dyn Dispatcher>;
                     let udp_tag = std::sync::Arc::<str>::from(in_cfg.tag.clone());
                     let task = tokio::spawn(async move {
                         blackwire_protocol::ss2022::udp::relay_ss2022_udp(
                             socket,
                             auth,
-                            dns_for_udp,
+                            dispatcher_for_udp,
                             udp_tag,
                         )
                         .await;
@@ -606,10 +649,22 @@ impl Instance {
         }
 
         Ok(Self {
+            dispatcher,
+            dns,
             tasks,
             reload,
             data_plane: DataPlaneStore::new(data_plane),
         })
+    }
+
+    /// Shared dispatcher used by proxy inbounds and client TUN capture.
+    pub fn dispatcher(&self) -> Arc<dyn Dispatcher> {
+        self.dispatcher.clone()
+    }
+
+    /// Borrow the same module used by destination resolution and FakeIP restore.
+    pub fn dns_module(&self) -> Option<&Arc<blackwire_app::dns::DnsModule>> {
+        self.dns.as_ref()
     }
 
     /// Wait for all inbound listeners to exit.

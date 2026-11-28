@@ -15,7 +15,7 @@
 //! After the handshake, the client wraps its first data write in the marker record.
 
 use blackwire_common::{BoxedStream, ProxyError};
-use blackwire_tls::ClientHelloBuilder;
+use blackwire_tls::{ClientHelloBuilder, FingerprintProfile};
 use rand::RngExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -74,9 +74,19 @@ pub async fn shadowtls_marker_connect(
 /// knowledge of the PSK by tainting a backend TLS ApplicationData record, then
 /// switches the stream to ShadowTLS v3 rolling-HMAC data frames.
 pub async fn shadowtls_v3_connect(
+    stream: BoxedStream,
+    psk: &[u8],
+    dest: &str,
+) -> Result<BoxedStream, ProxyError> {
+    shadowtls_v3_connect_with_profile(stream, psk, dest, &FingerprintProfile::chrome_131()).await
+}
+
+/// Apply ShadowTLS authentication using a profile supplied by the security layer.
+pub async fn shadowtls_v3_connect_with_profile(
     mut stream: BoxedStream,
     psk: &[u8],
     dest: &str,
+    profile: &FingerprintProfile,
 ) -> Result<BoxedStream, ProxyError> {
     let sni = shadowtls_sni_from_dest(dest)?;
     let client_hello = {
@@ -85,7 +95,7 @@ pub async fn shadowtls_v3_connect(
         let session_id = [0u8; 32];
         rng.fill(&mut random[..]);
 
-        let mut client_hello = ClientHelloBuilder::chrome_131()
+        let mut client_hello = ClientHelloBuilder::new(profile.clone())
             .build(sni, &random, &session_id, None, &mut rng)
             .to_vec();
         sign_client_hello_session_id(&mut client_hello, psk, &mut rng)?;
@@ -194,7 +204,6 @@ fn shadowtls_sni_from_dest(dest: &str) -> Result<&str, ProxyError> {
 mod tests {
     use super::*;
     use crate::shadowtls::marker::compute_marker;
-    use crate::shadowtls::server::shadowtls_accept;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -248,6 +257,9 @@ mod tests {
             let mut payload = vec![0u8; len];
             sock.read_exact(&mut payload).await.unwrap();
             assert_eq!(payload.first(), Some(&0x01));
+            // Client security supplies a profile with GREASE disabled. The
+            // first cipher after the fixed SessionID must be the real AES suite.
+            assert_eq!(&payload[73..75], &0x1301u16.to_be_bytes());
 
             let mut server_hello = vec![0x02, 0x00, 0x00, 0x22, 0x03, 0x03];
             server_hello.extend_from_slice(&[0x77; 32]);
@@ -265,9 +277,9 @@ mod tests {
         let shadow_addr = shadow.local_addr().unwrap();
         let server_task = tokio::spawn(async move {
             let (tcp, source) = shadow.accept().await.unwrap();
-            let mut stream = shadowtls_accept(Box::new(tcp), psk, &backend_addr.to_string())
-                .await
-                .unwrap();
+            use crate::security::{SecurityLayer, ShadowTlsServerSecurity};
+            let security = ShadowTlsServerSecurity::new(psk, backend_addr.to_string());
+            let mut stream = security.handshake(Box::new(tcp)).await.unwrap();
             assert_eq!(source.ip().to_string(), "127.0.0.1");
             let mut request = [0u8; 5];
             stream.read_exact(&mut request).await.unwrap();
@@ -277,9 +289,11 @@ mod tests {
         });
 
         let tcp = TcpStream::connect(shadow_addr).await.unwrap();
-        let mut stream = shadowtls_v3_connect(Box::new(tcp), psk, "example.com:443")
-            .await
-            .unwrap();
+        use crate::security::{SecurityLayer, ShadowTlsClientSecurity};
+        let mut profile = FingerprintProfile::named("chrome-131").unwrap();
+        profile.grease_policy = blackwire_tls::GreasePolicy::Disabled;
+        let security = ShadowTlsClientSecurity::new(psk, "example.com:443").with_profile(profile);
+        let mut stream = security.handshake(Box::new(tcp)).await.unwrap();
         stream.write_all(b"hello").await.unwrap();
         stream.flush().await.unwrap();
         let mut response = [0u8; 5];

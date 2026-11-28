@@ -376,6 +376,53 @@ pub async fn read_response_header<R: AsyncRead + Unpin>(
     Ok(())
 }
 
+/// Incremental response-header helpers for cancellation-safe UDP receive.
+pub(crate) fn udp_response_length(
+    bytes: &[u8],
+    key: &[u8; 16],
+    iv: &[u8; 16],
+) -> Result<usize, ProxyError> {
+    let len_key = kdf(key, &[PATH_RESP_LEN_KEY]);
+    let nonce = kdf(iv, &[PATH_RESP_LEN_IV]);
+    let plain = vmess_aead_decrypt(
+        &len_key,
+        &nonce,
+        bytes,
+        &[],
+        "VMess UDP response length authentication failed",
+    )?;
+    let size = usize::from(u16::from_be_bytes([plain[0], plain[1]]));
+    // Response header is four bytes plus at most 255 bytes of command data.
+    if !(4..=259).contains(&size) {
+        return Err(ProxyError::Protocol(
+            "invalid VMess UDP response header length".into(),
+        ));
+    }
+    Ok(size)
+}
+pub(crate) fn validate_udp_response(
+    bytes: &[u8],
+    expected_v: u8,
+    key: &[u8; 16],
+    iv: &[u8; 16],
+) -> Result<(), ProxyError> {
+    let header_key = kdf(key, &[PATH_RESP_HDR_KEY]);
+    let nonce = kdf(iv, &[PATH_RESP_HDR_IV]);
+    let plain = vmess_aead_decrypt(
+        &header_key,
+        &nonce,
+        bytes,
+        &[],
+        "VMess UDP response header authentication failed",
+    )?;
+    if plain.len() != 4 || plain[0] != expected_v || plain[1..] != [0, 0, 0] {
+        return Err(ProxyError::Protocol(
+            "unsupported or mismatched VMess UDP response header".into(),
+        ));
+    }
+    Ok(())
+}
+
 // ── Internal ──────────────────────────────────────────────────────────────────
 
 fn vmess_aead_encrypt(

@@ -1,0 +1,248 @@
+{
+  "active-loss": {
+    "native_success": false,
+    "native_error": "AssertionError(\"peer upstream remains bound: ('127.0.0.1', 61828)\")",
+    "traffic": {
+      "sent": 103,
+      "received": 90,
+      "missed": 13
+    },
+    "phases": [
+      {
+        "name": "replacement",
+        "revision_marker_correct": true,
+        "peer_receipt_before_activation_observation": true,
+        "drops_between_receipt_and_activation_observation": 2,
+        "old_association_retained": true,
+        "fresh_association_differs_from_original": true,
+        "held_reply_received": true
+      },
+      {
+        "name": "bind-failure",
+        "revision_marker_correct": true,
+        "peer_receipt_before_activation_observation": true,
+        "drops_between_receipt_and_activation_observation": 5,
+        "old_association_retained": true,
+        "fresh_association_differs_from_original": true,
+        "held_reply_received": true
+      },
+      {
+        "name": "service-failure",
+        "revision_marker_correct": true,
+        "peer_receipt_before_activation_observation": true,
+        "drops_between_receipt_and_activation_observation": 2,
+        "old_association_retained": true,
+        "fresh_association_differs_from_original": true,
+        "held_reply_received": true
+      },
+      {
+        "name": "initial",
+        "revision_marker_correct": true,
+        "peer_receipt_before_activation_observation": true,
+        "drops_between_receipt_and_activation_observation": 3,
+        "old_association_retained": true,
+        "fresh_association_differs_from_original": true,
+        "held_reply_received": true
+      }
+    ],
+    "relay_resource_errors": {
+      "queue_dropped": 0,
+      "socket_errors": 0,
+      "admission_dropped": 0,
+      "trace_dropped": 0
+    },
+    "unreleased_peer_upstreams": null,
+    "strict_deadlines_passed": null
+  },
+  "fresh-timeout": {
+    "native_success": false,
+    "native_error": "TimeoutError()",
+    "traffic": {
+      "sent": 116,
+      "received": 93,
+      "missed": 18
+    },
+    "phases": [],
+    "relay_resource_errors": {
+      "queue_dropped": 0,
+      "socket_errors": 0,
+      "admission_dropped": 0,
+      "trace_dropped": 0
+    },
+    "unreleased_peer_upstreams": null,
+    "strict_deadlines_passed": null
+  },
+  "held-timeout": {
+    "native_success": false,
+    "native_error": "TimeoutError()",
+    "traffic": {
+      "sent": 156,
+      "received": 130,
+      "missed": 21
+    },
+    "phases": [
+      {
+        "name": "replacement",
+        "revision_marker_correct": true,
+        "peer_receipt_before_activation_observation": true,
+        "drops_between_receipt_and_activation_observation": 1,
+        "old_association_retained": true,
+        "fresh_association_differs_from_original": true,
+        "held_reply_received": true
+      },
+      {
+        "name": "bind-failure",
+        "revision_marker_correct": true,
+        "peer_receipt_before_activation_observation": true,
+        "drops_between_receipt_and_activation_observation": 2,
+        "old_association_retained": true,
+        "fresh_association_differs_from_original": true,
+        "held_reply_received": true
+      },
+      {
+        "name": "service-failure",
+        "revision_marker_correct": true,
+        "peer_receipt_before_activation_observation": true,
+        "drops_between_receipt_and_activation_observation": 1,
+        "old_association_retained": true,
+        "fresh_association_differs_from_original": true,
+        "held_reply_received": true
+      }
+    ],
+    "relay_resource_errors": {
+      "queue_dropped": 0,
+      "socket_errors": 0,
+      "admission_dropped": 0,
+      "trace_dropped": 0
+    },
+    "unreleased_peer_upstreams": null,
+    "strict_deadlines_passed": null
+  },
+  "no-loss-control": {
+    "native_success": false,
+    "native_error": "AssertionError('cleanup failures=3, held reply timeouts=[]')",
+    "traffic": {
+      "sent": 91,
+      "received": 91,
+      "missed": 0,
+      "unfinished": 0
+    },
+    "phases": [
+      {
+        "name": "replacement",
+        "revision_marker_correct": true,
+        "peer_receipt_before_activation_observation": true,
+        "drops_between_receipt_and_activation_observation": 0,
+        "old_association_retained": true,
+        "fresh_association_differs_from_original": true,
+        "held_reply_received": true
+      },
+      {
+        "name": "bind-failure",
+        "revision_marker_correct": true,
+        "peer_receipt_before_activation_observation": true,
+        "drops_between_receipt_and_activation_observation": 0,
+        "old_association_retained": true,
+        "fresh_association_differs_from_original": true,
+        "held_reply_received": true
+      },
+      {
+        "name": "service-failure",
+        "revision_marker_correct": true,
+        "peer_receipt_before_activation_observation": true,
+        "drops_between_receipt_and_activation_observation": 0,
+        "old_association_retained": true,
+        "fresh_association_differs_from_original": true,
+        "held_reply_received": true
+      },
+      {
+        "name": "initial",
+        "revision_marker_correct": true,
+        "peer_receipt_before_activation_observation": true,
+        "drops_between_receipt_and_activation_observation": 0,
+        "old_association_retained": true,
+        "fresh_association_differs_from_original": true,
+        "held_reply_received": true
+      }
+    ],
+    "relay_resource_errors": {
+      "queue_dropped": 0,
+      "socket_errors": 0,
+      "admission_dropped": 0,
+      "trace_dropped": 0
+    },
+    "unreleased_peer_upstreams": [
+      [
+        "127.0.0.1",
+        50033
+      ],
+      [
+        "127.0.0.1",
+        65501
+      ],
+      [
+        "127.0.0.1",
+        65532
+      ]
+    ],
+    "strict_deadlines_passed": true
+  },
+  "pre-fix-bypass": {
+    "native_success": false,
+    "native_error": "TimeoutError('fixture condition did not become true')",
+    "traffic": {
+      "sent": 3054,
+      "received": 3054,
+      "missed": 0
+    },
+    "phases": [],
+    "relay_resource_errors": {
+      "queue_dropped": null,
+      "socket_errors": null,
+      "admission_dropped": null,
+      "trace_dropped": null
+    },
+    "unreleased_peer_upstreams": null,
+    "strict_deadlines_passed": null
+  },
+  "receipt-timeout": {
+    "native_success": false,
+    "native_error": "TimeoutError('fixture condition did not become true')",
+    "traffic": {
+      "sent": 260,
+      "received": 219,
+      "missed": 35,
+      "unfinished": 6
+    },
+    "phases": [],
+    "relay_resource_errors": {
+      "queue_dropped": 0,
+      "socket_errors": 0,
+      "admission_dropped": 0,
+      "trace_dropped": 0
+    },
+    "unreleased_peer_upstreams": null,
+    "strict_deadlines_passed": false
+  },
+  "rsa-setup": {
+    "native_success": false,
+    "native_error": "ConnectionResetError(54, 'Connection reset by peer')",
+    "traffic": {
+      "sent": 0,
+      "received": 0,
+      "missed": 0
+    },
+    "phases": [],
+    "relay_resource_errors": {
+      "queue_dropped": 0,
+      "socket_errors": 0,
+      "admission_dropped": 0,
+      "trace_dropped": 0
+    },
+    "unreleased_peer_upstreams": null,
+    "strict_deadlines_passed": null
+  },
+  "rsa-setup-original": {
+    "result_missing": true
+  }
+}

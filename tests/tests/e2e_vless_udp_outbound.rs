@@ -3,16 +3,14 @@
 //! Demonstrates blackwire acting as a VLESS UDP *client* (CMD 0x02):
 //!   1. Starts a blackwire VLESS server.
 //!   2. Starts a plain UDP echo server.
-//!   3. Opens a TCP connection and runs `connect_vless_on_stream()` with `Command::Udp`.
-//!   4. Sends raw UDP payload (no datagram framing — VLESS CMD 0x02 is raw relay).
+//!   3. Opens a VLESS UDP session over TCP.
+//!   4. Sends a length-prefixed UDP packet to the fixed destination.
 //!   5. Verifies the echo reply arrives.
 
 use std::sync::Arc;
 
 use blackwire_common::Address;
-use blackwire_protocol::vless::codec::Command;
-use blackwire_protocol::vless::outbound::connect_vless_on_stream;
-use blackwire_protocol::vless::udp::{read_udp_header, read_udp_payload, write_udp_packet};
+use blackwire_protocol::vless::open_vless_udp_session;
 use tokio::net::UdpSocket;
 use uuid::Uuid;
 
@@ -75,26 +73,21 @@ async fn vless_udp_outbound_client_roundtrip() {
         .await
         .unwrap();
     let echo_dest = Address::Ipv4(std::net::Ipv4Addr::LOCALHOST, echo_port);
-    let mut stream = connect_vless_on_stream(Box::new(tcp), &uuid, "", Command::Udp, &echo_dest)
+    let session = open_vless_udp_session(Box::new(tcp), &uuid, "", &echo_dest)
         .await
         .unwrap();
-
     let payload = b"vless-udp-outbound-ping";
-
-    // VLESS UDP framing: u16_be(addr_len) | address | payload
-    let mut frame_buf = Vec::with_capacity(64);
-    write_udp_packet(&mut stream, &echo_dest, payload, &mut frame_buf)
+    session
+        .send(bytes::Bytes::from_static(payload))
         .await
         .unwrap();
-
-    // Read the reply frame
-    let reply_dest = read_udp_header(&mut stream).await.unwrap();
-    let reply_payload = read_udp_payload(&mut stream).await.unwrap();
-
-    assert_eq!(reply_dest, echo_dest);
-    assert_eq!(reply_payload, payload, "echo payload mismatch");
-
-    drop(stream);
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), session.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.source, echo_dest);
+    assert_eq!(reply.data.as_ref(), payload, "echo payload mismatch");
+    drop(session);
     drop(server);
     echo_task.abort();
 }

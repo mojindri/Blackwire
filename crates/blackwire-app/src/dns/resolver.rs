@@ -1,38 +1,24 @@
-//! Real DNS resolver backed by `hickory-resolver`.
+//! Resolver cache policy over a real-address lookup transport.
 //!
-//! Supports:
-//! - System default resolver (when no servers are configured)
-//! - Custom upstream servers (plain UDP, IP addresses)
-//!
-//! The resolver is async and integrates cleanly with the Tokio runtime.
+//! The default transport is Hickory; upstream construction and socket creation
+//! live in separate modules. FakeIP policy remains in `DnsModule`.
 
+use super::transport::{DnsTransport, HickoryTransport};
+use super::{cache::DnsCache, policy::DnsFallbackPolicy, DnsQueryPolicy};
+use blackwire_common::ProxyError;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-use dashmap::DashMap;
-use hickory_resolver::config::{
-    ConnectionConfig, LookupIpStrategy, NameServerConfig, ResolverConfig,
-};
-use hickory_resolver::net::runtime::TokioRuntimeProvider;
-use hickory_resolver::TokioResolver;
 use tracing::debug;
 
-use blackwire_common::ProxyError;
-
 const POSITIVE_CACHE_TTL: Duration = Duration::from_secs(60);
-const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(10);
+const MAX_POSITIVE_CACHE_TTL: Duration = Duration::from_secs(300);
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
 
 /// A DNS resolver that can perform real name lookups.
 pub struct DnsResolver {
-    inner: TokioResolver,
-    cache: DashMap<String, DnsCacheEntry>,
-}
-
-#[derive(Clone)]
-struct DnsCacheEntry {
-    expires_at: Instant,
-    result: Result<Vec<IpAddr>, String>,
+    transport: Arc<dyn DnsTransport>,
+    cache: DnsCache,
 }
 
 impl DnsResolver {
@@ -46,224 +32,238 @@ impl DnsResolver {
     /// Plain IP addresses plus `udp://`, `tcp://`, `tls://`, and `https://`
     /// upstreams are supported.
     pub async fn new(servers: &[String]) -> Result<Self, ProxyError> {
-        let resolver = if servers.is_empty() {
-            build_system_resolver()?
-        } else {
-            match build_custom_config(servers).await {
-                Some(config) => {
-                    let mut builder =
-                        TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
-                    builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
-                    builder.build().map_err(|e| {
-                        ProxyError::Protocol(format!("DNS custom resolver build: {e}"))
-                    })?
-                }
-                None => {
-                    // All operator-configured servers were unparseable.
-                    // Fall back to the system resolver (xray uses NewLocalDNSClient()).
-                    tracing::warn!(
-                        "all configured DNS servers are invalid; \
-                         falling back to system resolver — check your config"
-                    );
-                    build_system_resolver()?
-                }
-            }
-        };
+        Self::new_with_fallback(servers, DnsFallbackPolicy::default()).await
+    }
 
-        Ok(Self {
-            inner: resolver,
-            cache: DashMap::new(),
-        })
+    pub async fn new_with_fallback(
+        servers: &[String],
+        fallback: DnsFallbackPolicy,
+    ) -> Result<Self, ProxyError> {
+        Self::new_with_policy(servers, fallback, DnsQueryPolicy::default()).await
+    }
+
+    pub async fn new_with_policy(
+        servers: &[String],
+        fallback: DnsFallbackPolicy,
+        query: DnsQueryPolicy,
+    ) -> Result<Self, ProxyError> {
+        Ok(Self::with_transport(Arc::new(
+            HickoryTransport::new_with_policy(servers, fallback, query).await?,
+        )))
+    }
+
+    /// Attach a lookup transport with one bounded cache (512 domain results).
+    /// Transport expiry is capped at 300s positive/5s negative; missing positive
+    /// expiry uses 60s. Zero/expired deadlines are never cached.
+    pub fn with_transport(transport: Arc<dyn DnsTransport>) -> Self {
+        Self {
+            transport,
+            cache: DnsCache::new(512),
+        }
+    }
+
+    pub async fn query_records(
+        &self,
+        name: &str,
+        kind: hickory_resolver::proto::rr::RecordType,
+    ) -> Result<Option<hickory_resolver::proto::op::Message>, ProxyError> {
+        use hickory_resolver::proto::{
+            op::{Message, MessageType, OpCode},
+            rr::{
+                rdata::{A, AAAA},
+                Name, RData, Record, RecordType,
+            },
+        };
+        if let Some(response) = self.transport.query_records(name, kind).await? {
+            return Ok(Some(response));
+        }
+        // Legacy address-only transports keep using the one real-address cache.
+        if !matches!(kind, RecordType::A | RecordType::AAAA) {
+            return Ok(None);
+        }
+        let ips = self.resolve(name).await?;
+        let name = Name::from_utf8(name)
+            .map_err(|error| ProxyError::DnsResolutionFailed(error.to_string()))?;
+        let mut response = Message::new(0, MessageType::Response, OpCode::Query);
+        for ip in ips {
+            let data = match (kind, ip) {
+                (RecordType::A, IpAddr::V4(ip)) => RData::A(A(ip)),
+                (RecordType::AAAA, IpAddr::V6(ip)) => RData::AAAA(AAAA(ip)),
+                _ => continue,
+            };
+            response.add_answer(Record::from_rdata(name.clone(), 0, data));
+        }
+        Ok(Some(response))
     }
 
     /// Resolve a domain name to a list of IP addresses.
     ///
     /// Returns all A and AAAA records from the first successful lookup.
     pub async fn resolve(&self, domain: &str) -> Result<Vec<IpAddr>, ProxyError> {
-        let key = domain.trim_end_matches('.').to_ascii_lowercase();
-        let now = Instant::now();
-        if let Some(entry) = self.cache.get(&key) {
-            if entry.expires_at > now {
-                debug!(domain = %domain, "DNS cache hit");
-                return entry
-                    .result
-                    .clone()
-                    .map_err(|e| ProxyError::DnsResolutionFailed(format!("{domain}: {e}")));
-            }
+        if let Some(cached) = self.cache.get_result(domain) {
+            debug!(domain = %domain, "DNS cache hit");
+            return cached
+                .map_err(|reason| ProxyError::DnsResolutionFailed(format!("{domain}: {reason}")));
         }
 
         debug!(domain = %domain, "DNS cache miss");
-        let resolved = self
-            .inner
-            .lookup_ip(domain)
-            .await
-            .map(|lookup| lookup.iter().collect::<Vec<IpAddr>>())
-            .map_err(|e| e.to_string())
-            .and_then(|ips| {
-                if ips.is_empty() {
-                    Err("no records returned".to_string())
-                } else {
-                    Ok(ips)
-                }
-            });
-
-        let ttl = if resolved.is_ok() {
-            POSITIVE_CACHE_TTL
-        } else {
-            NEGATIVE_CACHE_TTL
+        let (resolved, expires) = match self.transport.lookup_with_expiry(domain).await {
+            Ok(answer) if !answer.ips.is_empty() => {
+                let now = Instant::now();
+                let expires = answer
+                    .valid_until
+                    .unwrap_or(now + POSITIVE_CACHE_TTL)
+                    .min(now + MAX_POSITIVE_CACHE_TTL);
+                (Ok(answer.ips), expires)
+            }
+            Ok(_) => (
+                Err("no records returned".to_string()),
+                Instant::now() + NEGATIVE_CACHE_TTL,
+            ),
+            Err(failure) => {
+                let now = Instant::now();
+                let expires = failure
+                    .valid_until
+                    .unwrap_or(now + NEGATIVE_CACHE_TTL)
+                    .min(now + NEGATIVE_CACHE_TTL);
+                let reason = match failure.error {
+                    ProxyError::DnsResolutionFailed(message) => message,
+                    other => other.to_string(),
+                };
+                (Err(reason), expires)
+            }
         };
-        self.cache.insert(
-            key,
-            DnsCacheEntry {
-                expires_at: now + ttl,
-                result: resolved.clone(),
-            },
-        );
-
-        resolved.map_err(|e| ProxyError::DnsResolutionFailed(format!("{domain}: {e}")))
+        self.cache.insert_result(domain, resolved.clone(), expires);
+        resolved.map_err(|reason| ProxyError::DnsResolutionFailed(format!("{domain}: {reason}")))
     }
-}
-
-/// Build a system resolver using `/etc/resolv.conf` (or OS equivalent).
-///
-/// This matches xray's `NewLocalDNSClient()` fallback path.
-fn build_system_resolver() -> Result<TokioResolver, ProxyError> {
-    let mut builder =
-        TokioResolver::builder(TokioRuntimeProvider::default()).unwrap_or_else(|_| {
-            TokioResolver::builder_with_config(
-                ResolverConfig::default(),
-                TokioRuntimeProvider::default(),
-            )
-        });
-    builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
-    builder
-        .build()
-        .map_err(|e| ProxyError::Protocol(format!("DNS system resolver build: {e}")))
-}
-
-/// Build a custom resolver config from server address strings.
-///
-/// Returns `None` if all servers fail to parse (caller falls back to system
-/// resolver with a warning).
-///
-/// Build resolver config from Xray/sing-box style server URLs (`udp://`, `tcp://`,
-/// `tls://`, `https://`).
-async fn build_custom_config(servers: &[String]) -> Option<ResolverConfig> {
-    let mut name_servers: Vec<NameServerConfig> = Vec::new();
-
-    for server in servers {
-        if let Some(ns) = parse_dns_upstream(server).await {
-            name_servers.push(ns);
-        } else {
-            tracing::warn!(server = %server, "cannot parse DNS server address; skipping");
-        }
-    }
-
-    if name_servers.is_empty() {
-        return None;
-    }
-
-    Some(ResolverConfig::from_parts(None, vec![], name_servers))
-}
-
-async fn parse_dns_upstream(server: &str) -> Option<NameServerConfig> {
-    if let Some(rest) = server.strip_prefix("https://") {
-        let (host, path) = split_host_path(rest);
-        let ip = resolve_host_ip(&host, 443).await?;
-        return Some(NameServerConfig::https(
-            ip,
-            Arc::from(host.as_str()),
-            Some(Arc::from(path.as_str())),
-        ));
-    }
-    if let Some(rest) = server.strip_prefix("tls://") {
-        let (host, _) = split_host_path(rest);
-        let ip = resolve_host_ip(&host, 853).await?;
-        return Some(NameServerConfig::tls(ip, Arc::from(host.as_str())));
-    }
-    if let Some(rest) = server.strip_prefix("udp://") {
-        return parse_ip_upstream(rest, true).await;
-    }
-    if let Some(rest) = server.strip_prefix("tcp://") {
-        return parse_ip_upstream(rest, false).await;
-    }
-    if let Ok(ip) = server.parse::<IpAddr>() {
-        return Some(NameServerConfig::new(
-            ip,
-            true,
-            vec![ConnectionConfig::udp(), ConnectionConfig::tcp()],
-        ));
-    }
-    if let Ok(sa) = server.parse::<std::net::SocketAddr>() {
-        return Some(NameServerConfig::new(
-            sa.ip(),
-            true,
-            vec![ConnectionConfig::udp(), ConnectionConfig::tcp()],
-        ));
-    }
-    None
-}
-
-fn split_host_path(url: &str) -> (String, String) {
-    let (host, path) = url.split_once('/').unwrap_or((url, ""));
-    if path.is_empty() {
-        (host.to_string(), "/".to_string())
-    } else {
-        let mut normalized = String::with_capacity(path.len() + 1);
-        normalized.push('/');
-        normalized.push_str(path);
-        (host.to_string(), normalized)
-    }
-}
-
-async fn resolve_host_ip(host: &str, default_port: u16) -> Option<IpAddr> {
-    let (name, port) = if let Some((h, p)) = host.rsplit_once(':') {
-        (h, p.parse().unwrap_or(default_port))
-    } else {
-        (host, default_port)
-    };
-    let mut addrs = tokio::net::lookup_host((name, port)).await.ok()?;
-    addrs.next().map(|a| a.ip())
-}
-
-async fn parse_ip_upstream(host_port: &str, prefer_udp: bool) -> Option<NameServerConfig> {
-    let ip = if let Ok(sa) = host_port.parse::<std::net::SocketAddr>() {
-        sa.ip()
-    } else if let Ok(ip) = host_port.parse::<IpAddr>() {
-        ip
-    } else {
-        resolve_host_ip(host_port, 53).await?
-    };
-    let conns = if prefer_udp {
-        vec![ConnectionConfig::udp(), ConnectionConfig::tcp()]
-    } else {
-        vec![ConnectionConfig::tcp()]
-    };
-    Some(NameServerConfig::new(ip, true, conns))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Resolver builds without panicking when given empty server list.
-    #[tokio::test]
-    async fn resolver_builds_system() {
-        let r = DnsResolver::new(&[]).await;
-        assert!(r.is_ok());
+    struct CountingTransport {
+        calls: AtomicUsize,
+        response: Result<Vec<IpAddr>, &'static str>,
+    }
+    #[async_trait]
+    impl DnsTransport for CountingTransport {
+        async fn lookup(&self, _domain: &str) -> Result<Vec<IpAddr>, ProxyError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.response
+                .clone()
+                .map_err(|e| ProxyError::DnsResolutionFailed(e.into()))
+        }
     }
 
-    /// Resolver builds without panicking with a valid upstream IP.
-    #[tokio::test]
-    async fn resolver_builds_custom_ip() {
-        let r = DnsResolver::new(&["8.8.8.8".to_string()]).await;
-        assert!(r.is_ok());
+    struct ExpiringTransport {
+        calls: AtomicUsize,
+        expiry: Instant,
+        negative: bool,
+    }
+    #[async_trait]
+    impl DnsTransport for ExpiringTransport {
+        async fn lookup(&self, domain: &str) -> Result<Vec<IpAddr>, ProxyError> {
+            self.lookup_with_expiry(domain)
+                .await
+                .map(|answer| answer.ips)
+                .map_err(|failure| failure.error)
+        }
+        async fn lookup_with_expiry(
+            &self,
+            _domain: &str,
+        ) -> Result<super::super::transport::DnsAnswer, super::super::transport::DnsLookupError>
+        {
+            use super::super::transport::{DnsAnswer, DnsLookupError};
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.negative {
+                Err(DnsLookupError {
+                    error: ProxyError::DnsResolutionFailed("missing records".into()),
+                    valid_until: Some(self.expiry),
+                })
+            } else {
+                Ok(DnsAnswer {
+                    ips: vec!["192.0.2.42".parse().unwrap()],
+                    valid_until: Some(self.expiry),
+                })
+            }
+        }
     }
 
-    /// Resolver builds with a DoH URL (Xray/sing-box style).
     #[tokio::test]
-    async fn resolver_builds_with_doh() {
-        let r = DnsResolver::new(&["https://dns.google/dns-query".to_string()]).await;
-        assert!(r.is_ok());
+    async fn expired_transport_deadlines_are_not_extended_or_cached() {
+        for negative in [false, true] {
+            let transport = Arc::new(ExpiringTransport {
+                calls: AtomicUsize::new(0),
+                expiry: Instant::now(),
+                negative,
+            });
+            let resolver = DnsResolver::with_transport(transport.clone());
+            for _ in 0..2 {
+                let result = resolver.resolve("expiry.example").await;
+                assert_eq!(result.is_err(), negative);
+            }
+            assert_eq!(transport.calls.load(Ordering::Relaxed), 2);
+            assert_eq!(resolver.cache.len(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn resolver_cache_is_bounded_and_hits_preserve_lru_order() {
+        let transport = Arc::new(CountingTransport {
+            calls: AtomicUsize::new(0),
+            response: Ok(vec!["192.0.2.42".parse().unwrap()]),
+        });
+        let resolver = DnsResolver::with_transport(transport.clone());
+        for i in 0..512 {
+            resolver.resolve(&format!("{i}.example")).await.unwrap();
+        }
+        resolver.resolve("0.example").await.unwrap();
+        resolver.resolve("512.example").await.unwrap();
+        assert_eq!(resolver.cache.len(), 512);
+        resolver.resolve("0.example").await.unwrap();
+        assert_eq!(transport.calls.load(Ordering::Relaxed), 513);
+        resolver.resolve("1.example").await.unwrap();
+        assert_eq!(transport.calls.load(Ordering::Relaxed), 514);
+    }
+
+    #[tokio::test]
+    async fn resolver_cache_policy_is_independent_of_lookup_transport() {
+        let ips = vec!["192.0.2.42".parse().unwrap()];
+        let transport = Arc::new(CountingTransport {
+            calls: AtomicUsize::new(0),
+            response: Ok(ips.clone()),
+        });
+        let resolver = DnsResolver::with_transport(transport.clone());
+        for name in ["Example.COM.", "example.com", "EXAMPLE.com"] {
+            assert_eq!(resolver.resolve(name).await.unwrap(), ips);
+        }
+        assert_eq!(transport.calls.load(Ordering::Relaxed), 1);
+        resolver.resolve("other.example").await.unwrap();
+        assert_eq!(transport.calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn resolver_negatively_caches_failures_and_empty_transport_answers() {
+        for response in [Err("upstream failed"), Ok(Vec::new())] {
+            let transport = Arc::new(CountingTransport {
+                calls: AtomicUsize::new(0),
+                response,
+            });
+            let resolver = DnsResolver::with_transport(transport.clone());
+            for name in ["Example.COM.", "example.com"] {
+                let err = resolver.resolve(name).await.unwrap_err();
+                let reason = match &transport.response {
+                    Err(reason) => *reason,
+                    Ok(_) => "no records returned",
+                };
+                assert!(
+                    matches!(err, ProxyError::DnsResolutionFailed(message) if message == format!("{name}: {reason}"))
+                );
+            }
+            assert_eq!(transport.calls.load(Ordering::Relaxed), 1);
+        }
     }
 }

@@ -201,11 +201,25 @@ export interface RouteInput {
   users: string[];
 }
 
+export interface DnsFallbackPolicy {
+  invalidUpstreams: boolean;
+  routingErrors: boolean;
+  routingTimeouts: boolean;
+  prefetchTimeouts: boolean;
+}
+
+export interface DnsQueryPolicy {
+  upstreamSelection: "adaptive" | "ordered";
+  clientSubnet: "disabled";
+}
+
 export interface RoutingDns {
   domainStrategy: string;
   geoipFile: string | null;
   geositeFile: string | null;
   dnsServers: string[];
+  dnsFallback: DnsFallbackPolicy;
+  dnsQuery: DnsQueryPolicy;
   rules: RouteInput[];
   balancers: BalancerInput[];
 }

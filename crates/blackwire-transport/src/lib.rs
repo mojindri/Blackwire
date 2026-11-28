@@ -15,10 +15,13 @@
 //! is what the protocol layer receives. The protocol layer never knows which
 //! transport is underneath.
 
+#[cfg(feature = "browser-tls")]
+mod browser_tls;
 #[cfg(target_os = "linux")]
 mod ktls;
 mod pem;
 pub mod reality;
+pub mod security;
 pub mod tcp;
 
 // Native QUIC protocols
@@ -26,7 +29,11 @@ pub mod hysteria2;
 /// Packet classification and deficit-round-robin scheduler for TUN inner flows.
 pub mod innerflow;
 pub mod quic;
+mod quic_udp_pool;
+/// Bounded association routing and receive queues for native QUIC UDP pools.
+pub mod quic_udp_registry;
 pub mod tuic;
+mod udp_fragment;
 
 // TLS and WebSocket transports
 pub mod tls;
@@ -73,6 +80,10 @@ pub use reality::{
     tls_pem_for_auth_key, RealityAccepted, RealityClient, RealityClientConfig, RealityServer,
     RealityServerConfig, Tls13Stream,
 };
+pub use security::{
+    NoSecurity, RealityTlsServerSecurity, SecurityLayer, ShadowTlsClientSecurity,
+    ShadowTlsServerSecurity, TlsClientSecurity, TlsServerSecurity,
+};
 pub use shadowtls::{
     compute_marker, shadowtls_accept, shadowtls_connect, shadowtls_marker_accept,
     shadowtls_marker_connect, shadowtls_v3_connect, write_marker_record,
@@ -101,3 +112,6 @@ pub use ws::{ws_accept, ws_connect, WsConnectConfig};
 // Re-export quinn's congestion module so downstream crates can implement
 // or use congestion controllers without depending on quinn directly.
 pub use quinn::congestion;
+
+#[cfg(test)]
+mod quic_udp_session_tests;

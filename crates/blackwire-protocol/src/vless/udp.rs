@@ -1,208 +1,253 @@
-//! VLESS UDP packet framing — matches Xray `proxy/vless/encoding` UDP encoding.
-//!
-//! Each datagram on the stream: `u16_be(addr_len) | address(port+atyp+host) | payload`.
+//! Ordinary VLESS CMD_UDP uses one destination in the request header and
+//! `u16_be(payload_len) | payload` per datagram (Xray encoding/addons.go).
+//! XUDP/Mux.Cool has its own framing in `mux.rs`.
+use blackwire_app::{
+    dns::DnsModule, runtime_stats, wait_for_user_write_budget, UserBandwidthDirection,
+};
+use blackwire_common::{udp_bind, Address, ProxyError};
+use bytes::{Bytes, BytesMut};
+use std::{net::SocketAddr, sync::Arc};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+pub const MAX_UDP_PAYLOAD_LEN: usize = u16::MAX as usize;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt as _};
-
-use blackwire_app::dns::DnsModule;
-use blackwire_app::runtime_stats;
-use blackwire_app::{wait_for_user_write_budget, UserBandwidthDirection};
-use blackwire_common::{Address, ProxyError};
-
-use super::codec::{decode_address_port, encode_address_port};
-
-/// Read the address header of one VLESS UDP packet.
-pub async fn read_udp_header<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Address, ProxyError> {
-    let addr_len = reader.read_u16().await? as usize;
-    if addr_len == 0 || addr_len > 512 {
-        return Err(ProxyError::Protocol(format!(
-            "invalid VLESS UDP address length {addr_len}"
-        )));
+pub fn encode_udp_packet(payload: &[u8]) -> Result<Vec<u8>, ProxyError> {
+    if payload.len() > MAX_UDP_PAYLOAD_LEN {
+        return Err(ProxyError::Protocol(
+            "VLESS UDP payload exceeds 65535 bytes".into(),
+        ));
     }
-    let mut addr_buf = vec![0u8; addr_len];
-    reader.read_exact(&mut addr_buf).await?;
-    decode_address_port(&addr_buf)
-}
-
-/// Read payload bytes for the current UDP packet (bounded read for one datagram).
-pub async fn read_udp_payload<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, ProxyError> {
-    let mut buf = vec![0u8; 65507];
-    let n = tokio::time::timeout(Duration::from_millis(500), reader.read(&mut buf))
-        .await
-        .map_err(|_| ProxyError::Protocol("VLESS UDP payload read timeout".into()))?
-        .map_err(|e| ProxyError::Transport(e.to_string()))?;
-    Ok(buf[..n].to_vec())
-}
-
-/// Write one VLESS UDP packet to the stream.
-///
-/// `frame` is a caller-supplied scratch buffer reused across calls to avoid
-/// per-packet allocation. The three fields are coalesced into one `write_all`
-/// so TLS-backed streams produce a single record instead of three.
-pub async fn write_udp_packet<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    dest: &Address,
-    payload: &[u8],
-    frame: &mut Vec<u8>,
-) -> Result<(), ProxyError> {
-    let addr_bytes = encode_address_port(dest)?;
-    if addr_bytes.len() > u16::MAX as usize {
-        return Err(ProxyError::Protocol("VLESS UDP address too long".into()));
-    }
-    frame.clear();
-    frame.extend_from_slice(&(addr_bytes.len() as u16).to_be_bytes());
-    frame.extend_from_slice(&addr_bytes);
+    let mut frame = Vec::with_capacity(payload.len() + 2);
+    frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     frame.extend_from_slice(payload);
-    writer.write_all(frame).await?;
-    writer.flush().await?;
-    Ok(())
+    Ok(frame)
 }
 
-/// Relay VLESS UDP packets between client stream and upstream UDP socket.
+/// Stateful cancellation-safe reader. Partial response headers and datagrams
+/// stay in this object until complete; EOF is clean only between frames.
+pub struct UdpPacketReader<R> {
+    stream: R,
+    buffered: BytesMut,
+    response_header: bool,
+    failed: bool,
+}
+impl<R: AsyncRead + Unpin> UdpPacketReader<R> {
+    pub fn new(stream: R) -> Self {
+        Self {
+            stream,
+            buffered: BytesMut::new(),
+            response_header: false,
+            failed: false,
+        }
+    }
+    pub fn with_response_header(stream: R) -> Self {
+        Self {
+            response_header: true,
+            ..Self::new(stream)
+        }
+    }
+    pub async fn read_packet(&mut self) -> Result<Option<Bytes>, ProxyError> {
+        if self.failed {
+            return Err(ProxyError::Transport("VLESS UDP reader closed".into()));
+        }
+        loop {
+            if self.response_header {
+                if self.buffered.first().is_some_and(|version| *version != 0) {
+                    self.failed = true;
+                    return Err(ProxyError::Protocol(
+                        "unexpected VLESS UDP response version".into(),
+                    ));
+                }
+                if self.buffered.len() >= 2 {
+                    let size = 2 + usize::from(self.buffered[1]);
+                    if self.buffered.len() >= size {
+                        let _ = self.buffered.split_to(size);
+                        self.response_header = false;
+                    }
+                }
+            }
+            if !self.response_header && self.buffered.len() >= 2 {
+                let size =
+                    2 + usize::from(u16::from_be_bytes([self.buffered[0], self.buffered[1]]));
+                if self.buffered.len() >= size {
+                    return Ok(Some(self.buffered.split_to(size).freeze().slice(2..)));
+                }
+            }
+            let mut chunk = [0; 4096];
+            match self.stream.read(&mut chunk).await {
+                Ok(0) if self.buffered.is_empty() && !self.response_header => return Ok(None),
+                Ok(0) => {
+                    self.failed = true;
+                    return Err(ProxyError::Protocol(
+                        "truncated VLESS UDP response header or packet".into(),
+                    ));
+                }
+                Ok(n) => self.buffered.extend_from_slice(&chunk[..n]),
+                Err(error) => {
+                    self.failed = true;
+                    return Err(error.into());
+                }
+            }
+        }
+    }
+}
+
+/// Relay the fixed request destination over one protected connected UDP socket.
+/// Sending and receiving run independently, so extra replies are preserved.
 pub async fn relay_vless_udp<S: AsyncRead + AsyncWrite + Unpin>(
-    mut client: S,
+    client: S,
+    destination: Address,
     dns: Option<Arc<DnsModule>>,
     inbound_tag: Arc<str>,
     user: Option<Arc<str>>,
 ) -> Result<(), ProxyError> {
-    use tokio::net::UdpSocket;
-
-    let socket_v4 = UdpSocket::bind("0.0.0.0:0")
-        .await
-        .map_err(|e| ProxyError::Transport(format!("VLESS UDP bind failed: {e}")))?;
-    let socket_v6 = UdpSocket::bind("[::]:0")
-        .await
-        .map_err(|e| ProxyError::Transport(format!("VLESS UDP bind failed: {e}")))?;
-
-    // Pre-allocate all I/O buffers once — no heap churn in the hot loop.
-    let mut addr_buf = [0u8; 512];
-    let mut payload_buf = vec![0u8; 65507];
-    let mut recv_buf = vec![0u8; 65535];
-    let mut frame_buf = Vec::with_capacity(512);
-
-    loop {
-        // Read 2-byte address-length prefix.
-        let addr_len = match client.read_u16().await {
-            Ok(n) => n as usize,
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(ProxyError::Transport(e.to_string())),
-        };
-        if addr_len == 0 || addr_len > 512 {
-            return Err(ProxyError::Protocol(format!(
-                "invalid VLESS UDP address length {addr_len}"
-            )));
+    let remote = blackwire_app::dns::DestinationResolver::new(dns.as_deref())
+        .resolve_one(
+            &destination,
+            blackwire_app::dns::AddressSelection::PreferIpv4,
+        )
+        .await?;
+    let socket = bind_udp_socket_for(remote).await?;
+    socket.connect(remote).await?;
+    let (reader, mut writer) = tokio::io::split(client);
+    let mut reader = UdpPacketReader::new(reader);
+    let upload = async {
+        while let Some(payload) = reader.read_packet().await? {
+            wait_for_user_write_budget(
+                user.as_deref(),
+                UserBandwidthDirection::Upload,
+                payload.len(),
+            )
+            .await;
+            socket.send(&payload).await?;
+            runtime_stats::record_relay_traffic(
+                &inbound_tag,
+                user.as_deref(),
+                payload.len() as u64,
+                0,
+            );
         }
-        client.read_exact(&mut addr_buf[..addr_len]).await?;
-        let dest = decode_address_port(&addr_buf[..addr_len])?;
-
-        // Single read into pre-allocated buffer — no intermediate Vec, no copy.
-        let n = tokio::time::timeout(Duration::from_millis(500), client.read(&mut payload_buf))
-            .await
-            .map_err(|_| ProxyError::Protocol("VLESS UDP payload read timeout".into()))?
-            .map_err(|e| ProxyError::Transport(e.to_string()))?;
-        if n == 0 {
-            continue;
+        Ok::<(), ProxyError>(())
+    };
+    let download = async {
+        let mut buffer = vec![0; MAX_UDP_PAYLOAD_LEN];
+        loop {
+            let n = socket.recv(&mut buffer).await?;
+            wait_for_user_write_budget(user.as_deref(), UserBandwidthDirection::Download, n).await;
+            let frame = encode_udp_packet(&buffer[..n])?;
+            writer.write_all(&frame).await?;
+            writer.flush().await?;
+            runtime_stats::record_relay_traffic(&inbound_tag, user.as_deref(), 0, n as u64);
         }
-
-        let upstream = resolve_udp_dest(&dest, dns.as_deref()).await?;
-        wait_for_user_write_budget(user.as_deref(), UserBandwidthDirection::Upload, n).await;
-        let socket = if upstream.is_ipv6() {
-            &socket_v6
-        } else {
-            &socket_v4
-        };
-        socket
-            .send_to(&payload_buf[..n], upstream)
-            .await
-            .map_err(|e| ProxyError::Transport(format!("VLESS UDP send: {e}")))?;
-        runtime_stats::record_relay_traffic(inbound_tag.as_ref(), user.as_deref(), n as u64, 0);
-
-        match tokio::time::timeout(Duration::from_secs(5), socket.recv(&mut recv_buf)).await {
-            Ok(Ok(rn)) if rn > 0 => {
-                wait_for_user_write_budget(user.as_deref(), UserBandwidthDirection::Download, rn)
-                    .await;
-                runtime_stats::record_relay_traffic(
-                    inbound_tag.as_ref(),
-                    user.as_deref(),
-                    0,
-                    rn as u64,
-                );
-                write_udp_packet(&mut client, &dest, &recv_buf[..rn], &mut frame_buf).await?;
-            }
-            _ => {}
-        }
-    }
-
-    Ok(())
+        #[allow(unreachable_code)]
+        Ok::<(), ProxyError>(())
+    };
+    tokio::select! { result = upload => result, result = download => result }
 }
 
-async fn resolve_udp_dest(
-    dest: &Address,
-    dns: Option<&DnsModule>,
-) -> Result<std::net::SocketAddr, ProxyError> {
-    match dest {
-        Address::Ipv4(ip, port) => Ok(std::net::SocketAddr::new(IpAddr::V4(*ip), *port)),
-        Address::Ipv6(ip, port) => Ok(std::net::SocketAddr::new(IpAddr::V6(*ip), *port)),
-        Address::Domain(name, port) => {
-            if let Some(dns) = dns {
-                let ip = prefer_ipv4_ip(dns.resolve(name).await?).ok_or_else(|| {
-                    ProxyError::DnsResolutionFailed(format!("{name}: no records"))
-                })?;
-                return Ok(std::net::SocketAddr::new(ip, *port));
-            }
-            let addrs = tokio::net::lookup_host((name.as_str(), *port))
-                .await
-                .map_err(|e| ProxyError::DnsResolutionFailed(format!("{name}: {e}")))?;
-            prefer_ipv4(addrs).ok_or_else(|| ProxyError::DnsResolutionFailed(name.clone()))
+/// Relay ordinary VLESS UDP through the dispatcher's pinned outbound session.
+/// Upload and download run independently to preserve extra and empty responses.
+pub async fn relay_vless_udp_session<S: AsyncRead + AsyncWrite + Unpin>(
+    client: S,
+    session: Arc<dyn blackwire_app::features::UdpOutboundSession>,
+    inbound_tag: Arc<str>,
+    user: Option<Arc<str>>,
+) -> Result<(), ProxyError> {
+    let (reader, mut writer) = tokio::io::split(client);
+    let mut reader = UdpPacketReader::new(reader);
+    let upload = async {
+        while let Some(payload) = reader.read_packet().await? {
+            wait_for_user_write_budget(
+                user.as_deref(),
+                UserBandwidthDirection::Upload,
+                payload.len(),
+            )
+            .await;
+            let length = payload.len();
+            session.send(payload).await?;
+            runtime_stats::record_relay_traffic(&inbound_tag, user.as_deref(), length as u64, 0);
         }
-    }
-}
-
-fn prefer_ipv4<I>(addrs: I) -> Option<SocketAddr>
-where
-    I: IntoIterator<Item = SocketAddr>,
-{
-    let mut first = None;
-    for addr in addrs {
-        if first.is_none() {
-            first = Some(addr);
+        Ok::<(), ProxyError>(())
+    };
+    let download = async {
+        loop {
+            let response = session.recv().await?;
+            wait_for_user_write_budget(
+                user.as_deref(),
+                UserBandwidthDirection::Download,
+                response.data.len(),
+            )
+            .await;
+            writer
+                .write_all(&encode_udp_packet(&response.data)?)
+                .await?;
+            writer.flush().await?;
+            runtime_stats::record_relay_traffic(
+                &inbound_tag,
+                user.as_deref(),
+                0,
+                response.data.len() as u64,
+            );
         }
-        if addr.is_ipv4() {
-            return Some(addr);
-        }
-    }
-    first
-}
-
-fn prefer_ipv4_ip<I>(ips: I) -> Option<IpAddr>
-where
-    I: IntoIterator<Item = IpAddr>,
-{
-    let mut first = None;
-    for ip in ips {
-        if first.is_none() {
-            first = Some(ip);
-        }
-        if ip.is_ipv4() {
-            return Some(ip);
-        }
-    }
-    first
+        #[allow(unreachable_code)]
+        Ok::<(), ProxyError>(())
+    };
+    tokio::select! { result = upload => result, result = download => result }
 }
 
 pub(crate) async fn bind_udp_socket_for(
     upstream: SocketAddr,
 ) -> Result<tokio::net::UdpSocket, ProxyError> {
-    let bind_addr = if upstream.is_ipv6() {
+    udp_bind(if upstream.is_ipv6() {
         "[::]:0"
     } else {
         "0.0.0.0:0"
-    };
-    tokio::net::UdpSocket::bind(bind_addr)
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn relay_reuses_one_socket_and_preserves_independent_extra_replies() {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let remote = upstream.local_addr().unwrap();
+            let destination = Address::Ipv4(std::net::Ipv4Addr::LOCALHOST, remote.port());
+            let (mut peer, stream) = tokio::io::duplex(1024);
+            let task = tokio::spawn(relay_vless_udp(
+                stream,
+                destination,
+                None,
+                Arc::from("test"),
+                None,
+            ));
+            peer.write_all(b"\x00\x03one\x00\x03two").await.unwrap();
+            let mut buffer = [0; 32];
+            let (n, first) = upstream.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..n], b"one");
+            let (n, second) = upstream.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..n], b"two");
+            assert_eq!(first, second);
+            // All replies arrive after both requests, including an extra and an empty reply.
+            for payload in [b"first".as_slice(), b"extra".as_slice(), b"".as_slice()] {
+                upstream.send_to(payload, first).await.unwrap();
+            }
+            let mut reader = UdpPacketReader::new(&mut peer);
+            for payload in [b"first".as_slice(), b"extra".as_slice(), b"".as_slice()] {
+                assert_eq!(
+                    reader.read_packet().await.unwrap().unwrap().as_ref(),
+                    payload
+                );
+            }
+            drop(reader);
+            peer.shutdown().await.unwrap();
+            task.await.unwrap().unwrap();
+            assert_eq!(peer.read(&mut buffer).await.unwrap(), 0);
+        })
         .await
-        .map_err(|e| ProxyError::Transport(format!("UDP bind failed: {e}")))
+        .unwrap();
+    }
 }

@@ -2,6 +2,27 @@
 
 Blackwire releases are MySQL-only. Do not publish a dual-source build.
 
+Version 0.2.7 requires schema 21. Back up the database and the previous
+executables, apply migrations with the migrator account, and then start the
+runtime and panel. Restore the database backup together with the previous
+executables if a schema downgrade is needed.
+
+The server rehearsal on Ubuntu 24.04/MySQL 8.4 verified a schema 16 to 21
+upgrade, distinct service credentials, incompatible-schema refusal, startup,
+revision activation, stale-write rejection, forced-deadlock retry, temporary
+database loss, failed-listener retention and full restoration of schema 16
+with the original binaries. This is bounded server evidence. Broad client-app
+compatibility and WAN performance remain unverified.
+
+Release verification for 0.2.7 passed the workspace suite (1048 tests),
+browser-TLS library suite (246 tests), three isolated MySQL upgrade/round-trip
+tests, two stock-peer test functions covering Xray and sing-box scenarios,
+64 frontend unit tests, the browser/API QA flow and 24 Python benchmark tests.
+Formatting, workspace Clippy with warnings denied and the MySQL-only
+consistency check passed. The workspace reports 14 ignored tests; the MySQL
+and stock-peer tests were run explicitly, while environment-specific Docker
+labs and privileged platform tests retain their opt-in requirements.
+
 ## Gates
 
 1. Run workspace tests and Black UI QA.
