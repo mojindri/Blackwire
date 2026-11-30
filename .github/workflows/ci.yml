@@ -42,7 +42,8 @@ jobs:
 
   black-ui:
     name: Black UI
-    runs-on: ubuntu-latest
+    # Playwright 1.60 supports Ubuntu 24.04; keep browser dependencies stable.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
       mysql:
