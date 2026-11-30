@@ -30,10 +30,9 @@ async function main() {
 
   browser = await chromium.launch({ headless: true });
   const context = await browser.newContext({
-    viewport: { width: 1440, height: 980 },
-    permissions: ["clipboard-read", "clipboard-write"],
-    origin: uiBase
+    viewport: { width: 1440, height: 980 }
   });
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: uiBase });
   const page = await context.newPage();
   page.setDefaultTimeout(10000);
   const consoleMessages = [];
@@ -58,9 +57,27 @@ async function main() {
 
   await addInbound(page, "qa-main", "26320");
   await addUser(page, "qa@example.com", "qa-main");
+  await waitForIdle(page);
+  // Chromium requires the document to be focused for the real clipboard API.
+  await page.bringToFront();
   const userRow = page.locator("tr", { hasText: "qa@example.com" });
+  const subscriptionResponse = page.waitForResponse((response) => new URL(response.url()).pathname.startsWith("/sub/"))
+    .catch(async (error) => {
+      throw new Error(`No subscription response; feedback: ${await page.locator(".copy-feedback").allTextContents()}; console: ${consoleMessages.join("; ")}`, { cause: error });
+    });
   await userRow.getByRole("button", { name: "Copy subscription content", exact: true }).click();
-  await page.getByText("Copied", { exact: true }).waitFor();
+  const subscription = await subscriptionResponse;
+  const subscriptionContent = await subscription.text();
+  if (!subscription.ok() || !subscriptionContent.trim()) {
+    throw new Error(`Subscription fetch failed (${subscription.status()}): ${subscriptionContent}`);
+  }
+  try {
+    await page.getByText("Copied", { exact: true }).waitFor();
+  } catch (error) {
+    throw new Error(`Subscription copy failed: ${await page.locator(".copy-feedback").allTextContents()}; console: ${consoleMessages.join("; ")}`, { cause: error });
+  }
+  const clipboardContent = await page.evaluate(() => navigator.clipboard.readText());
+  if (clipboardContent !== subscriptionContent) throw new Error("Clipboard does not contain the subscription content");
   await userRow.getByRole("button", { name: "Show subscription content QR code", exact: true }).click();
   const qrDialog = page.getByRole("dialog", { name: "Scan subscription content", exact: true });
   await qrDialog.locator("svg").filter({ hasText: "Hiddify subscription content" }).waitFor();
@@ -132,6 +149,8 @@ async function addUser(page, email, inboundLabel) {
 async function nav(page, name) {
   await page.getByRole("button", { name, exact: true }).click();
   await page.getByRole("heading", { name, exact: true }).waitFor();
+  // A pending refresh can replace form state after the heading is visible.
+  await waitForIdle(page);
 }
 
 async function strip(page, pattern) {
