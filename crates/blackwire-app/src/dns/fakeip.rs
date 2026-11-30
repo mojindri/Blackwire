@@ -95,6 +95,8 @@ impl FakeIpPool {
         self.network.contains(&ip)
     }
 
+    // Atomic::try_update is unavailable at the Rust 1.85 minimum.
+    #[allow(deprecated)]
     fn claim_ip(&self) -> Ipv4Addr {
         if self.forward.len() >= self.pool_size {
             let evicted = self.lru.lock().pop_lru().map(|(domain, _)| domain);

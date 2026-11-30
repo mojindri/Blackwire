@@ -149,8 +149,11 @@ pub fn parse_udp_datagram(buf: &[u8]) -> Result<(Address, &[u8], usize), ProxyEr
 
 /// One complete datagram borrowed from a stream accumulator.
 pub struct ParsedUdpDatagram<'a> {
+    /// Target address carried by this UDP frame.
     pub address: Address,
+    /// Borrowed UDP payload carried by this frame.
     pub payload: &'a [u8],
+    /// Number of input bytes consumed by the complete frame.
     pub consumed: usize,
 }
 

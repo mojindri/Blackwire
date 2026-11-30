@@ -41,6 +41,7 @@ impl DnsListener {
         Ok(Self { address, task })
     }
 
+    /// Bind the intercepted DNS listener at the supplied socket address.
     pub async fn bind(dns: Arc<DnsModule>, address: SocketAddr) -> Result<Self, ProxyError> {
         if !address.ip().is_loopback() {
             return Err(ProxyError::Protocol(
@@ -83,6 +84,7 @@ impl DnsListener {
         Ok(Self { address, task })
     }
 
+    /// Return the socket address bound by this listener.
     pub fn local_addr(&self) -> SocketAddr {
         self.address
     }

@@ -20,7 +20,9 @@ pub enum LookupPurpose {
 /// Selection for single-address UDP consumers; TCP ordering stays with the outbound.
 #[derive(Clone, Copy)]
 pub enum AddressSelection {
+    /// Select the first eligible resolved address.
     First,
+    /// Prefer an IPv4 address when one is available.
     PreferIpv4,
 }
 
@@ -30,10 +32,12 @@ pub struct DestinationResolver<'a> {
 }
 
 impl<'a> DestinationResolver<'a> {
+    /// Create a destination resolver using the optional configured DNS module.
     pub fn new(dns: Option<&'a DnsModule>) -> Self {
         Self { dns }
     }
 
+    /// Resolve a hostname using the policy for the requested lookup purpose.
     pub async fn resolve_domain(
         &self,
         name: &str,
@@ -68,6 +72,7 @@ impl<'a> DestinationResolver<'a> {
         }
     }
 
+    /// Resolve a destination and select one eligible socket address.
     pub async fn resolve_one(
         &self,
         dest: &Address,

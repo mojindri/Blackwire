@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
 
+/// Reject destinations or session parameters unsupported by UDP forwarding.
 pub fn validate_udp_target(
     uuid: &[u8; 16],
     flow: &str,

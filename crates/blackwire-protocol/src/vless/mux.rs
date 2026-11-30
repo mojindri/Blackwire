@@ -433,6 +433,7 @@ impl<R: AsyncReadExt + Unpin> FrameReader<R> {
     }
 }
 
+/// Relay Mux.Cool substreams through the selected dispatcher.
 pub async fn relay_mux_cool(
     stream: BoxedStream,
     ctx: Context,
@@ -441,6 +442,7 @@ pub async fn relay_mux_cool(
     relay_mux_cool_with_dns(stream, ctx, dispatcher, None).await
 }
 
+/// Relay Mux.Cool substreams using the dispatcher-owned DNS policy.
 pub async fn relay_mux_cool_with_dns(
     stream: BoxedStream,
     ctx: Context,

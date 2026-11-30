@@ -69,6 +69,7 @@ struct Ss2022UdpSession {
     max_payload: usize,
 }
 
+/// Open a persistent authenticated Shadowsocks 2022 UDP session for the destination.
 pub async fn open_ss2022_udp_session(
     server: SocketAddr,
     psk: &[u8; 32],

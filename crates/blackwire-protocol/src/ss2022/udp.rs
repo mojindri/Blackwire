@@ -489,6 +489,7 @@ pub(crate) fn decode_server_response(
 
 /// Conservative UDP wire limit usable on both IPv4 and IPv6 sockets.
 pub const MAX_UDP_WIRE_LEN: usize = 65507;
+/// Return the largest client payload that fits an encoded Shadowsocks 2022 UDP packet.
 pub fn max_client_payload(destination: &Address) -> Result<usize, ProxyError> {
     let mut address = bytes::BytesMut::new();
     write_socks5_address(&mut address, destination)?;

@@ -162,6 +162,7 @@ pub struct Dialer {
 }
 
 impl Dialer {
+    /// Create a dialer that applies the supplied socket policy to outbound connections.
     pub fn new(config: SocketConfig) -> Self {
         Self { config }
     }

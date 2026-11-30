@@ -35,6 +35,7 @@ impl DnsResolver {
         Self::new_with_fallback(servers, DnsFallbackPolicy::default()).await
     }
 
+    /// Create a resolver with an explicit system-DNS fallback policy.
     pub async fn new_with_fallback(
         servers: &[String],
         fallback: DnsFallbackPolicy,
@@ -42,6 +43,7 @@ impl DnsResolver {
         Self::new_with_policy(servers, fallback, DnsQueryPolicy::default()).await
     }
 
+    /// Create a resolver with explicit fallback and upstream selection policies.
     pub async fn new_with_policy(
         servers: &[String],
         fallback: DnsFallbackPolicy,
@@ -62,6 +64,7 @@ impl DnsResolver {
         }
     }
 
+    /// Query a DNS record type through the configured transport and fallback policy.
     pub async fn query_records(
         &self,
         name: &str,

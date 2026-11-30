@@ -114,6 +114,7 @@ impl DnsModule {
         Self::new_with_policy(config, fallback, DnsQueryPolicy::default()).await
     }
 
+    /// Create a resolver with explicit fallback and upstream selection policies.
     pub async fn new_with_policy(
         config: DnsModuleConfig,
         fallback: DnsFallbackPolicy,
@@ -141,6 +142,7 @@ impl DnsModule {
         })
     }
 
+    /// Return the configured system-DNS fallback policy.
     pub fn fallback_policy(&self) -> DnsFallbackPolicy {
         self.fallback
     }

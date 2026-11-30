@@ -12,6 +12,7 @@ pub struct ProtectedDnsRuntime {
     routing_mark: Option<u32>,
 }
 impl ProtectedDnsRuntime {
+    /// Create a DNS runtime that applies the supplied routing mark to sockets.
     pub fn new(routing_mark: Option<u32>) -> Self {
         Self {
             inner: TokioRuntimeProvider::default(),

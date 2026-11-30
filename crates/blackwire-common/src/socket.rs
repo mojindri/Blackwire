@@ -13,8 +13,11 @@ use crate::connect::TCP_CONNECT_TIMEOUT;
 /// Existing TCP keepalive policy, shared by accepted and outbound streams.
 #[derive(Debug, Clone, Copy)]
 pub struct KeepaliveConfig {
+    /// Idle duration before the first keepalive probe.
     pub idle: Duration,
+    /// Interval between unanswered keepalive probes.
     pub interval: Duration,
+    /// Maximum number of unanswered probes, when configured.
     pub retries: u32,
 }
 
@@ -36,10 +39,13 @@ pub struct SocketConfig {
     pub routing_mark: Option<u32>,
     /// Existing Linux TCP Fast Open support; best effort on older kernels.
     pub tcp_fast_open: bool,
+    /// Whether to disable the TCP Nagle algorithm.
     pub nodelay: bool,
     /// Buffer tuning is best effort because OS limits may cap the requested size.
     pub recv_buffer_size: Option<u32>,
+    /// Requested socket send buffer size in bytes.
     pub send_buffer_size: Option<u32>,
+    /// Optional TCP keepalive policy.
     pub keepalive: Option<KeepaliveConfig>,
     /// Total deadline, including resolution and all attempts for hostname dials.
     pub connect_timeout: Duration,

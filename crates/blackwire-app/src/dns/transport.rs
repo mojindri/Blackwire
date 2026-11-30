@@ -22,14 +22,18 @@ use std::{
 /// A positive answer with an absolute transport expiry, when available.
 #[derive(Debug)]
 pub struct DnsAnswer {
+    /// Resolved IP addresses in resolver order.
     pub ips: Vec<IpAddr>,
+    /// Cache expiry reported by the resolver, when available.
     pub valid_until: Option<Instant>,
 }
 
 /// Negative DNS expiry, when known (e.g. an SOA-derived TTL).
 #[derive(Debug)]
 pub struct DnsLookupError {
+    /// Resolution error associated with this result.
     pub error: ProxyError,
+    /// Cache expiry reported by the resolver, when available.
     pub valid_until: Option<Instant>,
 }
 
@@ -71,10 +75,12 @@ pub struct HickoryTransport {
 }
 
 impl HickoryTransport {
+    /// Create an instance with the supplied configuration.
     pub async fn new(servers: &[String]) -> Result<Self, ProxyError> {
         Self::new_with_fallback(servers, DnsFallbackPolicy::default()).await
     }
 
+    /// Create a resolver with an explicit system-DNS fallback policy.
     pub async fn new_with_fallback(
         servers: &[String],
         fallback: DnsFallbackPolicy,
@@ -82,6 +88,7 @@ impl HickoryTransport {
         Self::new_with_policy(servers, fallback, DnsQueryPolicy::default()).await
     }
 
+    /// Create a resolver with explicit fallback and upstream selection policies.
     pub async fn new_with_policy(
         servers: &[String],
         fallback: DnsFallbackPolicy,

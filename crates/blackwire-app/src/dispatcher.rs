@@ -151,13 +151,18 @@ impl BufferedTrafficRecorder {
 /// Consumers may reuse a session only while destination and handler identity
 /// remain unchanged. Selection itself does not open an association or send data.
 pub struct UdpOutboundRoute {
+    /// Connection metadata used when opening the outbound.
     pub context: Context,
+    /// Resolved target address for this route.
     pub destination: Address,
+    /// Tag of the selected outbound.
     pub outbound_tag: Arc<str>,
+    /// Selected outbound handler retained for this route.
     pub handler: Arc<dyn OutboundHandler>,
 }
 
 impl UdpOutboundRoute {
+    /// Open a persistent UDP session for the selected route.
     pub async fn open_session(&self) -> Result<Option<Arc<dyn UdpOutboundSession>>, ProxyError> {
         let started = Instant::now();
         let result = tokio::time::timeout(
@@ -178,6 +183,7 @@ impl UdpOutboundRoute {
         result
     }
 
+    /// Send one UDP packet and receive its response through this route.
     pub async fn roundtrip(
         &self,
         payload: bytes::Bytes,
@@ -198,6 +204,7 @@ impl UdpOutboundRoute {
         result
     }
 
+    /// Return whether both routes use the same destination and handler.
     pub fn same_target(&self, other: &Self) -> bool {
         self.destination == other.destination
             && self.outbound_tag == other.outbound_tag

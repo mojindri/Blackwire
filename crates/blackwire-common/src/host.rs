@@ -116,8 +116,11 @@ fn lookup_error(host: &str, error: impl std::fmt::Display) -> ProxyError {
 /// Endpoint description that can be inspected before any hostname lookup.
 /// Equivalent input forms to Tokio's sealed ToSocketAddrs are supported.
 pub enum Endpoint<'a> {
+    /// A single already resolved socket address.
     Socket(SocketAddr),
+    /// A borrowed list of resolved socket addresses.
     Sockets(&'a [SocketAddr]),
+    /// A hostname and destination port to resolve when dialing.
     Host(&'a str, u16),
 }
 impl Endpoint<'_> {
@@ -131,6 +134,7 @@ impl Endpoint<'_> {
 }
 /// Unlike opaque OS resolution, this conversion performs no network I/O.
 pub trait ToEndpoints: Sync {
+    /// Describe the destination without performing network I/O.
     fn to_endpoints(&self) -> Result<Endpoint<'_>, ProxyError>;
 }
 impl<T: ToEndpoints + ?Sized> ToEndpoints for &T {

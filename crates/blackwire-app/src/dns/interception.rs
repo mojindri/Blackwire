@@ -10,13 +10,16 @@ use super::{cache::cache_key, DnsModule};
 /// Address record families supported by the interception policy.
 #[derive(Debug, Clone, Copy)]
 pub enum InterceptQueryType {
+    /// An IPv4 address record query.
     A,
+    /// An IPv6 address record query.
     Aaaa,
 }
 
 /// Policy outcome; the listener remains responsible for DNS framing and TTLs.
 #[derive(Debug, PartialEq, Eq)]
 pub enum InterceptAnswer {
+    /// A synthetic IPv4 address allocated for the queried domain.
     FakeIp(Ipv4Addr),
     /// An eligible FakeIP AAAA query has no IPv6 synthetic pool to answer from.
     NoData,

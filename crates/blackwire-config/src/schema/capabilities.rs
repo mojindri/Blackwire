@@ -3,28 +3,47 @@ use super::{EndpointSettings, NetworkType, Protocol, SecurityType, StreamSetting
 use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+/// Transport category required by a proxy protocol.
 pub enum TransportRequirement {
+    /// A byte-stream transport.
     Stream,
+    /// A protocol-owned QUIC connection.
     NativeQuic,
+    /// A direct outbound connection without a proxy transport.
     Direct,
+    /// A security wrapper applied to another protocol.
     SecurityWrapper,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+/// Supported roles and transport features for one protocol.
 pub struct ProtocolCapabilities {
+    /// Protocol described by these capabilities.
     pub protocol: Protocol,
+    /// Whether an inbound handler is available.
     pub inbound: bool,
+    /// Whether an outbound handler is available.
     pub outbound: bool,
+    /// Whether UDP forwarding is supported.
     pub udp: bool,
+    /// Transport category used by the protocol.
     pub transport: TransportRequirement,
+    /// Whether outbound streams can use security wrappers.
     pub outbound_stream_wrappers: bool,
+    /// Supported security wrappers for outbound byte streams.
     pub stream_client_security: &'static [SecurityType],
+    /// Whether TLS is managed by the protocol-owned QUIC connection.
     pub native_quic_tls: bool,
+    /// Whether REALITY is supported for outbound streams.
     pub reality: bool,
+    /// Whether VLESS Vision flow handling is supported.
     pub vision: bool,
+    /// Whether the inbound accepts Mux.Cool sessions.
     pub inbound_mux_cool: bool,
+    /// Whether generic outbound multiplexing is implemented.
     pub outbound_generic_mux: bool,
 }
+/// Return the supported roles and features of a protocol.
 pub fn protocol_capabilities(protocol: &Protocol) -> ProtocolCapabilities {
     use TransportRequirement::*;
     let (inbound, outbound, udp, transport) = match protocol {
@@ -66,6 +85,7 @@ pub fn protocol_capabilities(protocol: &Protocol) -> ProtocolCapabilities {
         outbound_generic_mux: false,
     }
 }
+/// Return capability declarations for all protocol variants.
 pub fn all_protocol_capabilities() -> Vec<ProtocolCapabilities> {
     [
         Protocol::Vless,

@@ -36,6 +36,7 @@ pub enum GreasePolicy {
     /// Preserve Blackwire's existing Chrome-style placeholder placement.
     #[default]
     Chrome,
+    /// Disable GREASE extensions and placeholder values.
     Disabled,
 }
 
@@ -46,8 +47,10 @@ pub enum GreasePolicy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FingerprintProfile {
     #[serde(default)]
+    /// Name used to select this fingerprint profile.
     pub name: String,
     #[serde(default)]
+    /// GREASE insertion policy for this profile.
     pub grease_policy: GreasePolicy,
     /// TLS cipher suites, in the exact order they appear in the ClientHello.
     ///

@@ -50,7 +50,9 @@ pub struct UdpOutboundResponse {
 /// closes all association resources; no detached reader tasks may survive it.
 #[async_trait]
 pub trait UdpOutboundSession: Send + Sync + 'static {
+    /// Send a UDP payload through this session.
     async fn send(&self, payload: Bytes) -> Result<(), ProxyError>;
+    /// Receive the next UDP response from this session.
     async fn recv(&self) -> Result<UdpOutboundResponse, ProxyError>;
 }
 

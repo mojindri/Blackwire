@@ -169,6 +169,8 @@ impl AssociationRegistry {
     pub fn new(max_wire_id: u32) -> Result<Self, ProxyError> {
         Self::with_limits(max_wire_id, Limits::default())
     }
+    // Atomic::try_update is unavailable at the Rust 1.85 minimum.
+    #[allow(deprecated)]
     fn with_limits(max_wire_id: u32, limits: Limits) -> Result<Self, ProxyError> {
         if max_wire_id == 0 {
             return Err(ProxyError::Protocol(
@@ -341,6 +343,7 @@ impl AssociationRegistry {
         state.failed.is_none() && state.entries.contains_key(&wire_id)
     }
 
+    /// Return a snapshot of association, fragment and memory usage.
     pub fn usage(&self) -> RegistryUsage {
         let state = self.inner.state.lock().unwrap();
         let (incomplete_packets, fragment_bytes) = state.fragments.usage();

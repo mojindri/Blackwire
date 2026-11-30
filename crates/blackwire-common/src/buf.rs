@@ -136,6 +136,8 @@ impl BufferPool {
     ///
     /// The buffer is cleared before being pooled. If the pool is full,
     /// the buffer is dropped (freed) silently.
+    // Atomic::try_update is unavailable at the Rust 1.85 minimum.
+    #[allow(deprecated)]
     pub fn release(&self, mut buf: BytesMut) {
         let cap = buf.capacity();
         if cap == 0 {

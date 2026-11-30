@@ -562,23 +562,35 @@ fn default_shadowtls_version() -> u8 {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct SocketOptionsConfig {
+    /// Optional Linux socket routing mark.
     pub routing_mark: Option<u32>,
+    /// Whether to request Linux TCP Fast Open.
     pub tcp_fast_open: bool,
+    /// Whether to disable the TCP Nagle algorithm.
     pub nodelay: Option<bool>,
+    /// Requested socket receive buffer size in bytes.
     pub recv_buffer_size: Option<u32>,
+    /// Requested socket send buffer size in bytes.
     pub send_buffer_size: Option<u32>,
+    /// Total connection deadline in milliseconds.
     pub connect_timeout_ms: Option<u64>,
+    /// Optional TCP keepalive policy.
     pub keepalive: Option<SocketKeepaliveConfig>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// Serialized TCP keepalive probe settings.
 pub struct SocketKeepaliveConfig {
+    /// Idle seconds before sending the first keepalive probe.
     pub idle_secs: u32,
+    /// Seconds between unanswered keepalive probes.
     pub interval_secs: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Maximum number of unanswered probes, when configured.
     pub retries: Option<u32>,
 }
 impl SocketOptionsConfig {
+    /// Reject socket settings unsupported by the selected platform.
     pub fn validate_platform(&self, platform: &str) -> Result<(), String> {
         if !matches!(platform, "linux" | "macos" | "windows") {
             return Err(format!("socket controls are not supported on {platform}"));
@@ -620,6 +632,7 @@ impl SocketOptionsConfig {
 }
 
 impl StreamSettingsConfig {
+    /// Validate socket options for the protocol and endpoint direction.
     pub fn validate_socket_scope(
         &self,
         protocol: &super::Protocol,
@@ -643,6 +656,7 @@ impl StreamSettingsConfig {
 }
 
 impl StreamSettingsConfig {
+    /// Validate browser TLS settings for the protocol and endpoint direction.
     pub fn validate_browser_tls_scope(
         &self,
         protocol: &super::Protocol,

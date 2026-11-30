@@ -18,10 +18,15 @@ use std::sync::Arc;
 /// routing are separate concerns; absent values mean unknown, not a wildcard identity.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlatformIdentity {
+    /// Operating-system process identifier, when available.
     pub process_id: Option<u32>,
+    /// Originating process name, when available.
     pub process_name: Option<Arc<str>>,
+    /// Operating-system user identifier, when available.
     pub user_id: Option<u32>,
+    /// Originating application package, when available.
     pub package_name: Option<Arc<str>>,
+    /// Interface associated with the connection, when known.
     pub interface_name: Option<Arc<str>>,
 }
 

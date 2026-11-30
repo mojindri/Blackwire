@@ -61,6 +61,7 @@ impl DnsCache {
         self.get_result(domain)?.ok()
     }
 
+    /// Return whether the domain has an unexpired negative cache entry.
     pub fn is_negative_cached(&self, domain: &str) -> bool {
         matches!(self.get_result(domain), Some(Err(_)))
     }
@@ -88,6 +89,7 @@ impl DnsCache {
         );
     }
 
+    /// Cache a negative DNS result for the supplied TTL in seconds.
     pub fn insert_negative(&self, domain: &str, ttl_secs: u64) {
         self.insert_result(
             domain,

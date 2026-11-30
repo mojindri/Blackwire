@@ -14,6 +14,7 @@ use blackwire_common::{BoxedStream, DirectCopyStream, ProxyError};
 /// Role-specific types avoid accepting unsupported client/server combinations.
 #[async_trait]
 pub trait SecurityLayer: Send + Sync {
+    /// Negotiate security over the supplied byte stream.
     async fn handshake(&self, stream: BoxedStream) -> Result<BoxedStream, ProxyError>;
 }
 
@@ -39,12 +40,14 @@ enum TlsClientBackend {
 }
 
 impl TlsClientSecurity {
+    /// Create a TLS client wrapper from a server name and rustls configuration.
     pub fn new(server_name: impl Into<String>, config: Arc<rustls::ClientConfig>) -> Self {
         Self {
             server_name: server_name.into(),
             backend: TlsClientBackend::Native(config),
         }
     }
+    /// Create a TLS client wrapper with the selected fingerprint and ALPN protocols.
     pub fn with_fingerprint(
         server_name: impl Into<String>,
         alpn: &[&str],
@@ -79,6 +82,7 @@ impl TlsClientSecurity {
     }
 }
 
+/// Reject fingerprints unavailable in the current build.
 pub fn validate_tls_fingerprint(fingerprint: Option<&str>) -> Result<(), ProxyError> {
     if let Some(name) = fingerprint.filter(|name| *name != "native") {
         blackwire_tls::FingerprintProfile::named(name)
@@ -112,6 +116,7 @@ pub struct TlsServerSecurity {
 }
 
 impl TlsServerSecurity {
+    /// Create a TLS server wrapper from a shared TLS acceptor.
     pub fn new(acceptor: Arc<tokio_rustls::TlsAcceptor>) -> Self {
         Self { acceptor }
     }
@@ -132,6 +137,7 @@ pub struct ShadowTlsClientSecurity {
 }
 
 impl ShadowTlsClientSecurity {
+    /// Create a ShadowTLS client wrapper with its password and handshake destination.
     pub fn new(password: impl Into<Vec<u8>>, dest: impl Into<String>) -> Self {
         Self {
             password: password.into(),
@@ -140,6 +146,7 @@ impl ShadowTlsClientSecurity {
         }
     }
 
+    /// Use the supplied fingerprint for the security handshake.
     pub fn with_profile(mut self, profile: blackwire_tls::FingerprintProfile) -> Self {
         self.profile = profile;
         self
@@ -166,6 +173,7 @@ pub struct ShadowTlsServerSecurity {
 }
 
 impl ShadowTlsServerSecurity {
+    /// Create a ShadowTLS server wrapper with its password and handshake backend.
     pub fn new(password: impl Into<Vec<u8>>, backend: impl Into<String>) -> Self {
         Self {
             password: password.into(),

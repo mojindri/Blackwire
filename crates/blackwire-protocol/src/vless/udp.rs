@@ -9,8 +9,10 @@ use bytes::{Bytes, BytesMut};
 use std::{net::SocketAddr, sync::Arc};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+/// Maximum payload size representable by the VLESS UDP length field.
 pub const MAX_UDP_PAYLOAD_LEN: usize = u16::MAX as usize;
 
+/// Encode a UDP payload with its VLESS length prefix.
 pub fn encode_udp_packet(payload: &[u8]) -> Result<Vec<u8>, ProxyError> {
     if payload.len() > MAX_UDP_PAYLOAD_LEN {
         return Err(ProxyError::Protocol(
@@ -32,6 +34,7 @@ pub struct UdpPacketReader<R> {
     failed: bool,
 }
 impl<R: AsyncRead + Unpin> UdpPacketReader<R> {
+    /// Create a UDP packet reader over a stream without a response header.
     pub fn new(stream: R) -> Self {
         Self {
             stream,
@@ -40,12 +43,14 @@ impl<R: AsyncRead + Unpin> UdpPacketReader<R> {
             failed: false,
         }
     }
+    /// Create a packet reader that consumes the initial VLESS response header.
     pub fn with_response_header(stream: R) -> Self {
         Self {
             response_header: true,
             ..Self::new(stream)
         }
     }
+    /// Read the next complete UDP packet, or return None at stream EOF.
     pub async fn read_packet(&mut self) -> Result<Option<Bytes>, ProxyError> {
         if self.failed {
             return Err(ProxyError::Transport("VLESS UDP reader closed".into()));

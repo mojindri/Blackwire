@@ -24,6 +24,7 @@ use tokio::{
 
 /// Xray's 2048-byte packet body buffer minus length field and AES-GCM tag.
 pub const MAX_UDP_PAYLOAD_LEN: usize = 2030;
+/// Reject destinations or session parameters unsupported by UDP forwarding.
 pub fn validate_udp_target(destination: &Address) -> Result<(), ProxyError> {
     if let Address::Domain(domain, _) = destination {
         domain_wire_len(domain)?;
@@ -117,6 +118,7 @@ struct VmessUdpSession {
     writer: Mutex<Writer>,
 }
 
+/// Open a persistent VMess UDP session over the supplied stream.
 pub async fn open_vmess_udp_session(
     mut stream: BoxedStream,
     cmd_key: &[u8; 16],

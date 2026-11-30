@@ -69,6 +69,7 @@ pub struct DnsFallbackPolicy {
     pub invalid_upstreams: bool,
     /// Retry routing lookups through system DNS after a resolver error.
     pub routing_errors: bool,
+    /// Retry routing resolution through system DNS after a timeout.
     pub routing_timeouts: bool,
     /// Prefetch historically stops when configured resolution times out.
     pub prefetch_timeouts: bool,
@@ -86,6 +87,7 @@ impl Default for DnsFallbackPolicy {
 }
 
 impl DnsFallbackPolicy {
+    /// Return whether this policy matches the default configuration.
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -103,12 +105,14 @@ impl DnsFallbackPolicy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct DnsQueryPolicy {
+    /// Policy for selecting configured DNS upstreams.
     pub upstream_selection: DnsUpstreamSelection,
     /// ECS is deliberately disabled; unsupported modes fail deserialization.
     pub client_subnet: DnsClientSubnet,
 }
 
 impl DnsQueryPolicy {
+    /// Return whether this policy matches the default configuration.
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -116,6 +120,7 @@ impl DnsQueryPolicy {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// Scheduling policy for configured DNS upstream servers.
 pub enum DnsUpstreamSelection {
     /// Preserve Hickory/OS scheduling (query statistics for custom upstreams).
     #[default]
@@ -126,6 +131,7 @@ pub enum DnsUpstreamSelection {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// EDNS Client Subnet disclosure policy.
 pub enum DnsClientSubnet {
     /// Do not attach EDNS Client Subnet or infer it from connection metadata.
     #[default]
