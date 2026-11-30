@@ -667,6 +667,19 @@ impl Instance {
         self.dns.as_ref()
     }
 
+    /// Stop background tasks and wait until their listener resources are released.
+    ///
+    /// Unlike dropping the instance, this waits for task cancellation to finish,
+    /// so a replacement can safely bind the same addresses afterward.
+    pub async fn shutdown(mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+        for task in std::mem::take(&mut self.tasks) {
+            let _ = task.await;
+        }
+    }
+
     /// Wait for all inbound listeners to exit.
     ///
     /// In normal operation this runs forever. It only returns if all listeners

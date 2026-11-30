@@ -16,6 +16,9 @@ This project is pre-1.0. The support contract is owned by
 - Preserve UDP routing context, packet framing, fragment bounds and association
   cleanup across native TUIC, Hysteria2, VLESS, VMess, Trojan and Shadowsocks 2022.
 - Refresh cached route metadata after route-only configuration reloads.
+- Wait for replacement listeners to close before restoring the last-known-good
+  instance after a service handover failure.
+- Wait for panel refresh completion in browser QA before editing settings.
 
 ### Changed
 

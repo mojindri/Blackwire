@@ -746,8 +746,7 @@ async fn prepare_instance_handover(
         .take()
         .context("active instance disappeared during exclusive handover")?;
     let previous_config = Arc::clone(&previous.config);
-    drop(previous);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    previous.instance.shutdown().await;
 
     match Instance::from_config(new_config).await {
         Ok(instance) => Ok(instance),
@@ -771,7 +770,7 @@ async fn restore_after_service_failure(
     replacement: Instance,
     previous_config: Arc<Config>,
 ) -> Result<()> {
-    drop(replacement);
+    replacement.shutdown().await;
     let mut guard = live_instance.lock().await;
     if guard.is_none() {
         let restored = Instance::from_config(instance_runtime_config(&previous_config)).await?;
@@ -2052,8 +2051,7 @@ mod handover_tests {
         })));
         // Model the slot after exclusive preparation has released the old
         // listener. No privileged TUN or OS-specific busy resource is required.
-        drop(live.lock().await.take());
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        live.lock().await.take().unwrap().instance.shutdown().await;
         let mut next = (*previous).clone();
         next.metrics_addr = Some("invalid-metrics-address".into());
         let next = Arc::new(next);
@@ -2070,8 +2068,7 @@ mod handover_tests {
             &previous
         ));
         socks_ready(port).await;
-        drop(live.lock().await.take());
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        live.lock().await.take().unwrap().instance.shutdown().await;
         let _released = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     }
 }
