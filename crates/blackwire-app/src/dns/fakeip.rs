@@ -95,7 +95,7 @@ impl FakeIpPool {
         self.network.contains(&ip)
     }
 
-    // Atomic::try_update is unavailable at the Rust 1.85 minimum.
+    // Keep fetch_update available to older Rust toolchains.
     #[allow(deprecated)]
     fn claim_ip(&self) -> Ipv4Addr {
         if self.forward.len() >= self.pool_size {

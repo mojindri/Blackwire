@@ -13,7 +13,6 @@ fuzzing = []
 [dependencies]
 blackwire-common          = { path = "../blackwire-common" }
 blackwire-config          = { path = "../blackwire-config" }
-blackwire-transport       = { path = "../blackwire-transport" }
 blackwire-app             = { path = "../blackwire-app" }
 
 tokio.workspace         = true
@@ -50,3 +49,6 @@ futures.workspace       = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace          = true
+
+[dev-dependencies]
+blackwire-transport = { path = "../blackwire-transport" }

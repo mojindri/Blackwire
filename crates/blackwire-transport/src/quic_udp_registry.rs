@@ -169,7 +169,7 @@ impl AssociationRegistry {
     pub fn new(max_wire_id: u32) -> Result<Self, ProxyError> {
         Self::with_limits(max_wire_id, Limits::default())
     }
-    // Atomic::try_update is unavailable at the Rust 1.85 minimum.
+    // Keep fetch_update available to older Rust toolchains.
     #[allow(deprecated)]
     fn with_limits(max_wire_id: u32, limits: Limits) -> Result<Self, ProxyError> {
         if max_wire_id == 0 {

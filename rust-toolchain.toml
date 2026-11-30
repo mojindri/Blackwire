@@ -1,5 +1,5 @@
 # Selects the stable Rust release used by local development, CI, and container
-# builds. Cargo.toml records the minimum supported Rust version separately.
+# builds. The workspace follows stable Rust for its compiler and standard library.
 [toolchain]
 channel = "stable"
 components = ["rustfmt", "clippy"]
